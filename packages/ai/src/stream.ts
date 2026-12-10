@@ -24,6 +24,7 @@ import { isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import type { CortexCodeOptions } from "./providers/cortex-code";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
 import { isGitLabDuoModel, streamGitLabDuo } from "./providers/gitlab-duo";
@@ -48,6 +49,7 @@ import {
 	streamAnthropic,
 	streamAzureOpenAIResponses,
 	streamBedrock,
+	streamCortexCode,
 	streamCursor,
 	streamDevin,
 	streamGoogle,
@@ -890,6 +892,9 @@ function streamDispatch<TApi extends Api>(
 
 		case "ollama-chat":
 			return streamOllama(model as Model<"ollama-chat">, context, providerOptions as OllamaChatOptions);
+
+		case "cortex-code-cli":
+			return streamCortexCode(model as Model<"cortex-code-cli">, context, providerOptions as CortexCodeOptions);
 
 		case "cursor-agent":
 			return streamCursor(model as Model<"cursor-agent">, context, providerOptions as CursorOptions);
@@ -1778,6 +1783,12 @@ function mapOptionsForApi<TApi extends Api>(
 				reasoning: resolveOpenAiReasoningEffort(model, options),
 				disableReasoning: options?.disableReasoning,
 				toolChoice: options?.toolChoice,
+			});
+
+		case "cortex-code-cli":
+			return castApi<"cortex-code-cli">({
+				...base,
+				cwd: options?.cwd,
 			});
 
 		case "cursor-agent": {

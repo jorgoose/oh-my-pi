@@ -33,6 +33,7 @@ import {
 import type { BedrockOptions } from "./amazon-bedrock";
 import type { AnthropicOptions } from "./anthropic";
 import type { AzureOpenAIResponsesOptions } from "./azure-openai-responses";
+import type { CortexCodeOptions } from "./cortex-code";
 import type { CursorOptions } from "./cursor";
 import type { DevinOptions } from "./devin";
 import type { GoogleOptions } from "./google";
@@ -131,6 +132,14 @@ interface CursorProviderModule {
 	) => AssistantMessageEventStream;
 }
 
+interface CortexCodeProviderModule {
+	streamCortexCode: (
+		model: Model<"cortex-code-cli">,
+		context: Context,
+		options: CortexCodeOptions,
+	) => AssistantMessageEventStream;
+}
+
 interface DevinProviderModule {
 	streamDevin: (model: Model<"devin-agent">, context: Context, options: DevinOptions) => AssistantMessageEventStream;
 }
@@ -156,6 +165,7 @@ let openAICodexResponsesProviderModulePromise: Promise<LazyProviderModule<"opena
 let openAICompletionsProviderModulePromise: Promise<LazyProviderModule<"openai-completions">> | undefined;
 let openAIResponsesProviderModulePromise: Promise<LazyProviderModule<"openai-responses">> | undefined;
 let ollamaProviderModulePromise: Promise<LazyProviderModule<"ollama-chat">> | undefined;
+let cortexCodeProviderModulePromise: Promise<LazyProviderModule<"cortex-code-cli">> | undefined;
 let cursorProviderModulePromise: Promise<LazyProviderModule<"cursor-agent">> | undefined;
 let cursorProviderModuleOverride: LazyProviderModule<"cursor-agent"> | undefined;
 let devinProviderModulePromise: Promise<LazyProviderModule<"devin-agent">> | undefined;
@@ -422,6 +432,14 @@ function loadOllamaProviderModule(): Promise<LazyProviderModule<"ollama-chat">> 
 	return ollamaProviderModulePromise;
 }
 
+function loadCortexCodeProviderModule(): Promise<LazyProviderModule<"cortex-code-cli">> {
+	cortexCodeProviderModulePromise ||= import("./cortex-code").then(module => {
+		const provider = module as CortexCodeProviderModule;
+		return { stream: provider.streamCortexCode };
+	});
+	return cortexCodeProviderModulePromise;
+}
+
 function loadCursorProviderModule(): Promise<LazyProviderModule<"cursor-agent">> {
 	if (cursorProviderModuleOverride) {
 		return Promise.resolve(cursorProviderModuleOverride);
@@ -486,5 +504,6 @@ export const streamOpenAIResponses = createLazyStream(
 export const streamCursor = createLazyStream(loadCursorProviderModule);
 export const streamDevin = createLazyStream(loadDevinProviderModule);
 export const streamOllama = createLazyStream(loadOllamaProviderModule, OPENAI_IDLE_FLOORED_LAZY_STREAM_LIMITS);
+export const streamCortexCode = createLazyStream(loadCortexCodeProviderModule);
 
 export const streamBedrock = createLazyStream(loadBedrockProviderModule);

@@ -53,6 +53,7 @@ import {
 	zhipuCodingPlanModelManagerOptions,
 } from "./openai-compat";
 import {
+	cortexCodeModelManagerOptions,
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
 	gitLabDuoWorkflowModelManagerOptions,
@@ -119,6 +120,12 @@ export const CATALOG_PROVIDERS = [
 		envVars: ["CURSOR_ACCESS_TOKEN"],
 		createModelManagerOptions: (config: ModelManagerConfig) => cursorModelManagerOptions(config),
 		catalogDiscovery: { label: "Cursor", envVars: ["CURSOR_API_KEY"], oauthProvider: "cursor" },
+	},
+	{
+		id: "cortex-code",
+		defaultModel: "auto",
+		createModelManagerOptions: (config: ModelManagerConfig) => cortexCodeModelManagerOptions(config),
+		allowUnauthenticated: true,
 	},
 	{
 		id: "deepseek",

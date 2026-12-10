@@ -3,7 +3,168 @@ import { fetchCodexModels } from "../discovery/codex";
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
-import type { FetchImpl } from "../types";
+import type { FetchImpl, ModelSpec } from "../types";
+
+// ---------------------------------------------------------------------------
+// Cortex Code CLI
+// ---------------------------------------------------------------------------
+
+const CORTEX_CODE_MODELS: readonly ModelSpec<"cortex-code-cli">[] = [
+	{
+		id: "auto",
+		name: "Auto",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "claude-opus-4-8",
+		name: "Claude Opus 4.8",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "claude-opus-4-7",
+		name: "Claude Opus 4.7",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "claude-opus-4-6",
+		name: "Claude Opus 4.6",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "claude-sonnet-4-6",
+		name: "Claude Sonnet 4.6",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "claude-opus-4-5",
+		name: "Claude Opus 4.5",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "claude-sonnet-4-5",
+		name: "Claude Sonnet 4.5",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "claude-4-sonnet",
+		name: "Claude Sonnet 4.0",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "openai-gpt-5.5",
+		name: "OpenAI GPT 5.5",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "openai-gpt-5.4",
+		name: "OpenAI GPT 5.4",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+	{
+		id: "openai-gpt-5.2",
+		name: "OpenAI GPT 5.2",
+		api: "cortex-code-cli",
+		provider: "cortex-code",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	},
+];
+
+export interface CortexCodeModelManagerConfig {}
+
+export function cortexCodeModelManagerOptions(
+	_config: CortexCodeModelManagerConfig = {},
+): ModelManagerOptions<"cortex-code-cli"> {
+	return {
+		providerId: "cortex-code",
+		staticModels: CORTEX_CODE_MODELS,
+	};
+}
 
 // ---------------------------------------------------------------------------
 // OpenAI Codex

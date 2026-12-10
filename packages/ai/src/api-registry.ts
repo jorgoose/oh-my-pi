@@ -28,6 +28,7 @@ const BUILTIN_API_IDS = [
 	"google-gemini-cli",
 	"google-vertex",
 	"ollama-chat",
+	"cortex-code-cli",
 	"cursor-agent",
 	"gitlab-duo-agent",
 	"devin-agent",
