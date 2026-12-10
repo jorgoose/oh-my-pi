@@ -203,7 +203,13 @@ export class OAuthSelectorComponent extends Container {
 	#getSourceLabel(providerId: string): string {
 		const origin = this.#authStorage.getCredentialOrigin(providerId);
 		if (!origin) return "";
-		const detail = origin.kind === "env" && origin.envVar ? `env: ${origin.envVar}` : ORIGIN_LABELS[origin.kind];
+		const providerLabel = this.#allProviders.find(provider => provider.id === providerId)?.credentialLabel;
+		const detail =
+			origin.kind === "env" && origin.envVar
+				? `env: ${origin.envVar}`
+				: origin.kind === "api_key" && providerLabel
+					? providerLabel
+					: ORIGIN_LABELS[origin.kind];
 		return theme.fg("muted", ` (${detail})`);
 	}
 

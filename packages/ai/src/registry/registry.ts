@@ -8,6 +8,7 @@ import { basetenProvider } from "./baseten";
 import { cerebrasProvider } from "./cerebras";
 import { cloudflareAiGatewayProvider } from "./cloudflare-ai-gateway";
 import { coreWeaveProvider } from "./coreweave";
+import { cortexCodeProvider } from "./cortex-code";
 import { cursorProvider } from "./cursor";
 import { deepseekProvider } from "./deepseek";
 import { devinProvider } from "./devin";
@@ -84,6 +85,7 @@ const ALL = [
 	openrouterProvider,
 	githubCopilotProvider,
 	cursorProvider,
+	cortexCodeProvider,
 	devinProvider,
 	googleAntigravityProvider,
 	googleGeminiCliProvider,

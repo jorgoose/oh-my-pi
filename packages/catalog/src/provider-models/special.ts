@@ -3,7 +3,7 @@ import { fetchCodexModels } from "../discovery/codex";
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
-import type { FetchImpl } from "../types";
+import type { FetchImpl, ModelSpec } from "../types";
 
 // ---------------------------------------------------------------------------
 // OpenAI Codex
@@ -61,6 +61,32 @@ export function cursorModelManagerOptions(config: CursorModelManagerConfig = {})
 }
 
 const cursorDiscovery = once(() => import("../discovery/cursor"));
+
+// ---------------------------------------------------------------------------
+// Cortex Code CLI
+// ---------------------------------------------------------------------------
+
+const CORTEX_CODE_AUTO_MODEL: ModelSpec<"cortex-code"> = {
+	id: "auto",
+	name: "Cortex Code (auto)",
+	api: "cortex-code",
+	provider: "cortex-code",
+	baseUrl: "cortex-code://local",
+	reasoning: false,
+	input: ["text"],
+	supportsTools: false,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	// Cortex chooses the backing model, so these are conservative host-side budgeting values.
+	contextWindow: 200_000,
+	maxTokens: 64_000,
+};
+
+export function cortexCodeModelManagerOptions(): ModelManagerOptions<"cortex-code"> {
+	return {
+		providerId: "cortex-code",
+		staticModels: [CORTEX_CODE_AUTO_MODEL],
+	};
+}
 
 // ---------------------------------------------------------------------------
 // GitLab Duo Workflow

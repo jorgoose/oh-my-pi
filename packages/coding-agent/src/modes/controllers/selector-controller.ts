@@ -1484,9 +1484,15 @@ export class SelectorController {
 			const whoBase = identity?.type === "oauth" ? (identity.email ?? identity.accountId) : undefined;
 			const whoOrg = identity?.type === "oauth" ? (identity.orgName ?? identity.orgId) : undefined;
 			const who = whoBase ? ` as ${whoBase}${whoOrg ? ` (${whoOrg})` : ""}` : whoOrg ? ` as ${whoOrg}` : "";
+			const loginSuccessMessage = getOAuthProviders().find(
+				provider => provider.id === providerId,
+			)?.loginSuccessMessage;
 			block.addChild(
 				new Text(
-					theme.fg("success", `${theme.status.success} Successfully logged in to ${providerId}${who}`),
+					theme.fg(
+						"success",
+						`${theme.status.success} ${loginSuccessMessage ?? `Successfully logged in to ${providerId}${who}`}`,
+					),
 					1,
 					0,
 				),

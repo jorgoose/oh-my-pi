@@ -61,6 +61,10 @@ export interface ProviderCatalogEntry {
 	readonly id: string;
 	/** Preferred model ID when no explicit selection is made. */
 	readonly defaultModel: string;
+	/** Provider-specific setup guidance shown when bundled models are locked. */
+	readonly authHelp?: string;
+	/** Provider-specific action text for the locked model-hub login row. */
+	readonly loginLabel?: string;
 	/** Environment variables consulted (in order) for the provider's runtime API-key env fallback. */
 	readonly envVars?: readonly string[];
 	/** Runtime model-manager factory. Omitted for catalog-only providers. */

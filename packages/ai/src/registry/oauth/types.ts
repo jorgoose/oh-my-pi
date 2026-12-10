@@ -53,6 +53,10 @@ export interface OAuthProviderInfo {
 	id: OAuthProviderId;
 	name: string;
 	available: boolean;
+	/** Human-readable label for a login-stored string when it is not an API key. */
+	credentialLabel?: string;
+	/** Provider-specific success text when login configures rather than immediately authenticates. */
+	loginSuccessMessage?: string;
 	/**
 	 * Provider id the login stores credentials under, when it differs from `id`
 	 * (e.g. `openai-codex-device` ⇒ `openai-codex`). Lets callers map a login
@@ -84,4 +88,6 @@ export interface OAuthProviderInterface {
 	getApiKey?(credentials: OAuthCredentials): string;
 	/** Store resulting OAuth credentials under a different provider id. */
 	readonly storeCredentialsAs?: string;
+	readonly credentialLabel?: string;
+	readonly loginSuccessMessage?: string;
 }

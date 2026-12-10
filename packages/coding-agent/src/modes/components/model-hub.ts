@@ -1830,8 +1830,11 @@ export class ModelHubComponent implements Component {
 		lines.push("");
 		lines.push(truncateToWidth(theme.fg("warning", `  ${entry.label} has no credentials configured`), width));
 		lines.push("");
-		const envVars = entry.providerId ? (getCatalogProviderEntry(entry.providerId)?.envVars ?? []) : [];
-		if (envVars.length > 0) {
+		const catalogEntry = entry.providerId ? getCatalogProviderEntry(entry.providerId) : undefined;
+		const envVars = catalogEntry?.envVars ?? [];
+		if (catalogEntry?.authHelp) {
+			lines.push(truncateToWidth(theme.fg("muted", `  ${catalogEntry.authHelp}`), width));
+		} else if (envVars.length > 0) {
 			lines.push(
 				truncateToWidth(
 					theme.fg("muted", `  Set ${envVars.join(" or ")} in your environment, or add a key in config.`),
@@ -1843,7 +1846,8 @@ export class ModelHubComponent implements Component {
 		}
 		if (entry.oauth) {
 			this.#lockedLoginLine = lines.length + 1; // +1 for the status row offset handled by caller
-			lines.push(truncateToWidth(theme.fg("accent", `  ${theme.nav.cursor} Log in with OAuth (Enter)`), width));
+			const loginLabel = catalogEntry?.loginLabel ?? "Log in with OAuth (Enter)";
+			lines.push(truncateToWidth(theme.fg("accent", `  ${theme.nav.cursor} ${loginLabel}`), width));
 		}
 		lines.push("");
 		const catalogCount = entry.catalogCount ?? 0;
@@ -1898,7 +1902,7 @@ export class ModelHubComponent implements Component {
 			return "↑/↓ rows · Enter pick · f fallback · x clear · t thinking · c cycle · [/] reorder · n new";
 		}
 		if (entry.kind === "provider" && entry.locked) {
-			return entry.oauth ? "Enter log in · ↑/↓ providers · Esc close" : "↑/↓ providers · Esc close";
+			return entry.oauth ? "Enter configure · ↑/↓ providers · Esc close" : "↑/↓ providers · Esc close";
 		}
 		const arrows = this.#focus === "scope" ? "↑/↓ providers · → models" : "↑/↓ models · ← providers";
 		const refresh = entry.kind === "provider" ? " · F5 refresh" : "";

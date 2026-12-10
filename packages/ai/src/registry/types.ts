@@ -40,6 +40,10 @@ export interface ProviderDefinition {
 	readonly available?: boolean;
 	/** Whether to surface in the interactive login list. Defaults to true when `login` is present. */
 	readonly showInLoginList?: boolean;
+	/** Human-readable label for a login-stored string when it is not an API key. */
+	readonly credentialLabel?: string;
+	/** Provider-specific success text when login configures rather than immediately authenticates. */
+	readonly loginSuccessMessage?: string;
 	// --- env-var fallback (the catalog table's `envVars` supplies plain names; set this only for computed resolvers) ---
 	readonly envKeys?: KeyResolver;
 	// --- interactive login (OAuthProviderInterface-compatible) ---

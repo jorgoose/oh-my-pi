@@ -1,5 +1,6 @@
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
+import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
 import {
 	type Component,
@@ -226,8 +227,11 @@ export class SignInTab implements SetupTab {
 			});
 			await this.host.ctx.session.modelRegistry.refresh();
 			if (this.#disposed) return;
+			const loginSuccessMessage = getOAuthProviders().find(
+				provider => provider.id === providerId,
+			)?.loginSuccessMessage;
 			this.#statusLines = [
-				theme.fg("success", `${theme.status.success} Signed in to ${providerId}`),
+				theme.fg("success", `${theme.status.success} ${loginSuccessMessage ?? `Signed in to ${providerId}`}`),
 				theme.fg("dim", `Credentials saved to ${getAgentDbPath()}`),
 			];
 			this.#authUrl = undefined;

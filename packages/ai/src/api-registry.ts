@@ -29,6 +29,7 @@ const BUILTIN_API_IDS = [
 	"google-vertex",
 	"ollama-chat",
 	"cursor-agent",
+	"cortex-code",
 	"gitlab-duo-agent",
 	"devin-agent",
 ] as const satisfies readonly KnownApi[];

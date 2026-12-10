@@ -22,7 +22,39 @@ The registry can hold a model even when it is not currently selectable. A model 
 
 `disabledProviders` is checked *before* credentials. If a provider ID is disabled, no stored key, OAuth session, environment variable, `.env` entry, or `models.yml` `apiKey` will make it selectable — the provider's models are dropped from availability regardless of credentials. Removing the ID from the effective list restores them.
 
-Keyless local engines are a special case: `ollama`, `llama.cpp`, and `lm-studio` are treated as keyless when no key is configured, so their discovered models are selectable as soon as the engine answers — no login required. See [Built-in local engines](#built-in-local-engines).
+Keyless local engines are a special case: `ollama`, `llama.cpp`, and `lm-studio` are treated as keyless when no key is configured, so their discovered models are selectable as soon as the engine answers — no login required. External credential chains are another: Bedrock, Vertex, and Cortex Code remain credential owners, while OMP detects enough local configuration to make their models available. See [Built-in local engines](#built-in-local-engines).
+
+### Cortex Code CLI
+
+The built-in `cortex-code/auto` model runs the locally installed Cortex Code CLI as an OMP provider. Cortex owns its agent loop and coding tools for the turn; OMP sends the current transcript over Cortex's stream-JSON stdin protocol, translates streamed text and terminal usage/errors back into normal OMP events, and uses the active OMP working directory as Cortex's workdir.
+
+Install Cortex Code, then run `/login cortex-code` in OMP. The same provider-login dialog used by other OMP providers handles both first-run setup and later profile selection:
+
+- With no existing profile, it prompts for the Snowflake account identifier, username, and profile name. It writes a permission-restricted `connections.toml` entry using Cortex CLI's documented `externalbrowser` authentication. PAT and key-pair profiles remain available through manual Snowflake configuration.
+- With one profile, it selects that profile automatically.
+- With multiple profiles, it lists them and prompts for the profile to use.
+
+OMP stores only the selected **profile name** in its auth database. Cortex owns the actual OAuth/SSO authentication and OS-keychain token cache; because the Cortex CLI has no standalone login command, it opens browser authentication when the selected profile is first used by `cortex-code/auto`.
+
+```toml
+# ~/.snowflake/connections.toml
+[development]
+account = "myorg-myaccount"
+user = "me@example.com"
+authenticator = "externalbrowser"
+warehouse = "COMPUTE_WH"
+```
+
+You can also create or edit profiles manually as shown above. OMP detects a non-empty connection file using the same external-credential-chain pattern as Bedrock profiles and Vertex Application Default Credentials; it never reads connection secrets into its auth store. Run `cortex connections list` to verify manual configuration. `/logout cortex-code` removes the OMP selection but does not delete the Snowflake profile, its OS-keychain tokens, or the Snowflake session.
+
+Connection selection follows this order:
+
+1. an explicit per-request `connection` option (API consumers);
+2. the profile name selected with `/login cortex-code`;
+3. `CORTEX_CODE_CONNECTION`;
+4. Cortex Code's own active/default connection.
+
+The executable defaults to `cortex` on `PATH`; set `CORTEX_CODE_CLI_PATH` to use another binary. Set `CORTEX_CODE_CONFIG_FILE` to pass a different `connections.toml` or `config.toml` to Cortex with `--config-file`. `SNOWFLAKE_HOME` is also honored by Snowflake's normal configuration lookup. Cortex's settings continue to own authentication refresh, MFA/SSO, tool permissions, hooks, MCP servers, and all other agent behavior.
 
 ## Credentials and precedence
 
@@ -92,6 +124,7 @@ Each provider has one or more environment variables that supply a key when no st
 | `cursor` | `CURSOR_ACCESS_TOKEN` |
 | `azure` | `AZURE_OPENAI_API_KEY` |
 | `amazon-bedrock` | `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, or an ECS/IRSA credential chain |
+| `cortex-code` | `CORTEX_CODE_CONNECTION`, or a non-empty Snowflake connection file (`CORTEX_CODE_CONFIG_FILE`, `$SNOWFLAKE_HOME/connections.toml`, or `~/.snowflake/connections.toml`) |
 
 ### Additional hosted providers
 

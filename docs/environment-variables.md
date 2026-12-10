@@ -111,6 +111,17 @@ The gateway has no dedicated env vars — it inherits `OMP_AUTH_BROKER_*`. Its o
 
 ## 2) Provider-specific runtime configuration
 
+### Cortex Code CLI
+
+| Variable | Default / behavior |
+| --- | --- |
+| `CORTEX_CODE_CLI_PATH` | Overrides the `cortex` executable used by the built-in `cortex-code/auto` provider. |
+| `CORTEX_CODE_CONNECTION` | Selects a named Snowflake connection profile when OMP has no `/login cortex-code` profile selection. Passed to Cortex as `--connection`. |
+| `CORTEX_CODE_CONFIG_FILE` | Uses a non-default Snowflake `connections.toml` or `config.toml`. OMP checks this file for provider availability and passes it to Cortex as `--config-file`. |
+| `SNOWFLAKE_HOME` | Standard Snowflake configuration directory override. Cortex connection discovery checks `$SNOWFLAKE_HOME/connections.toml` before the default `~/.snowflake/connections.toml`. |
+
+OMP stores only an optional Snowflake **profile name** selected through `/login cortex-code`; passwords, PATs, private keys, SSO, MFA, and refresh state remain owned by Snowflake/Cortex Code. When no profile exists, `/login cortex-code` can create an `externalbrowser` entry in `connections.toml`; Cortex opens the browser when that profile is first used. Connection-specific secrets can use Snowflake's standard `SNOWFLAKE_CONNECTIONS_<PROFILE>_<FIELD>` variables without being copied into OMP.
+
 ### Anthropic Foundry Gateway (Azure / enterprise proxy)
 
 When `CLAUDE_CODE_USE_FOUNDRY` is enabled, Anthropic requests switch to Foundry mode:

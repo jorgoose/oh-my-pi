@@ -24,6 +24,7 @@ import { isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import type { CortexCodeOptions } from "./providers/cortex-code";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
 import { isGitLabDuoModel, streamGitLabDuo } from "./providers/gitlab-duo";
@@ -48,6 +49,7 @@ import {
 	streamAnthropic,
 	streamAzureOpenAIResponses,
 	streamBedrock,
+	streamCortexCode,
 	streamCursor,
 	streamDevin,
 	streamGoogle,
@@ -893,6 +895,9 @@ function streamDispatch<TApi extends Api>(
 
 		case "cursor-agent":
 			return streamCursor(model as Model<"cursor-agent">, context, providerOptions as CursorOptions);
+
+		case "cortex-code":
+			return streamCortexCode(model as Model<"cortex-code">, context, providerOptions as CortexCodeOptions);
 
 		case "devin-agent":
 			return streamDevin(model as Model<"devin-agent">, context, providerOptions as DevinOptions);
@@ -1789,6 +1794,12 @@ function mapOptionsForApi<TApi extends Api>(
 				onToolResult,
 			});
 		}
+
+		case "cortex-code":
+			return castApi<"cortex-code">({
+				...base,
+				cwd: options?.cwd,
+			});
 
 		case "gitlab-duo-agent":
 			return castApi<"gitlab-duo-agent">({
