@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A subagent spawned with an explicit `model` that is unknown or unavailable fails with an error naming that model instead of running on the parent's model.
+- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`, and project settings no longer turn off the user config's `models.offline` for per-call subagents.
 - Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 ### Breaking Changes
 
@@ -14,13 +14,12 @@
 ### Added
 
 - In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
-- The `list_models` tool lists the models and role presets (such as `smol`) a subagent can be spawned on right now.
+- The `list_models` tool lists the models a subagent can be spawned on with a per-call `model` right now, and says how an operator approves more.
+- `task.perCallModelCredentialed: true` in the user config approves any chat model with credentials as a per-call subagent `model`, still narrowed by `task.perCallModelAllow`, `enabledModels`, `disabledProviders` and `models.offline`; project settings can turn it off but not on.
 
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- A subagent's `model` (task items, eval `agent()` and `workpool()`) accepts any model whose provider has credentials, or a role preset such as `smol`, with no config edit; `task.perCallModelAllow`, `enabledModels`, `disabledProviders` and `models.offline` still narrow the choice, and a project config can narrow these lists but not widen them.
-- `task.perCallModel` now defaults to `on`; set it to `eval` or `off` to restrict per-call subagent models.
 
 ### Added
 

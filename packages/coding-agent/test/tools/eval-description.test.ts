@@ -97,13 +97,14 @@ describe("eval tool description", () => {
 		expect(disabled.agents).not.toContain("tools?=None");
 	});
 
-	it("documents agent()/workpool() model presets and list_models only while task.perCallModel is not off", () => {
-		for (const mode of ["off", "on", "eval", undefined] as const) {
+	// Advertisement content is covered through the task tool (task-schema.test.ts); this pins the eval gate.
+	it("advertises approved agent()/workpool() selectors only while task.perCallModel is not off", () => {
+		for (const mode of ["off", "on", "eval"] as const) {
 			const tool = new EvalTool(
 				makeSession({
 					readActive: false,
 					settings: {
-						...(mode === undefined ? {} : { "task.perCallModel": mode }),
+						"task.perCallModel": mode,
 						modelRoles: { smol: "anthropic/claude-haiku-4-5", slow: "openai/gpt-5.5" },
 						"task.perCallModelAllow": ["openai/gpt-5.5"],
 					},
@@ -112,19 +113,33 @@ describe("eval tool description", () => {
 			const texts = [tool.docTopics().agents ?? "", tool.description];
 			if (mode === "off") {
 				for (const text of texts) {
-					for (const guidance of ["model?=None", "list_models"]) expect(text).not.toContain(guidance);
+					for (const guidance of ["model?=None", "anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) {
+						expect(text).not.toContain(guidance);
+					}
 				}
 				continue;
 			}
 			expect(texts[0].match(/model\?=None/g)).toHaveLength(2);
-			expect(texts[0]).toContain("`model`: a role preset (e.g. `smol`)");
-			expect(texts[0]).toContain("`list_models`");
 			for (const text of texts) {
-				// Usable models come from list_models, so configured values never reach the description.
+				// The allowlist admits only slow's model; smol's would be refused at dispatch.
+				expect(text).toContain("`openai/gpt-5.5` (slow)");
 				expect(text).not.toContain("anthropic/claude-haiku-4-5");
-				expect(text).not.toContain("openai/gpt-5.5");
 			}
 		}
+	});
+
+	it("advertises any credentialed chat model to agent() only under the operator's task.perCallModelCredentialed", () => {
+		const agents = (credentialed: boolean) =>
+			new EvalTool(
+				makeSession({
+					readActive: false,
+					settings: { "task.perCallModel": "eval", "task.perCallModelCredentialed": credentialed },
+				}),
+			).docTopics().agents ?? "";
+		expect(agents(true)).toContain("; any credentialed chat model `list_models` shows.");
+		const off = agents(false);
+		expect(off).not.toContain("any credentialed chat model");
+		expect(off).toContain("Call `list_models` for the exact models you may pass.");
 	});
 
 	it("renders helper syntax only for available runtimes", () => {

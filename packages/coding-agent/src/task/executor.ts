@@ -34,7 +34,7 @@ import {
 } from "../async";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import { ModelRegistry } from "../config/model-registry";
+import { isAuthenticated, kNoAuth, ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -177,8 +177,13 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, type PerCallModelGrants } from "./model-approval";
-import { PerCallModelError, resolvePerCallModel } from "./spawnable-models";
+import {
+	assertPerCallModelApproved,
+	LIST_MODELS_POINTER,
+	PerCallModelError,
+	type PerCallModelGrants,
+	perCallModelOffline,
+} from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -560,13 +565,8 @@ export interface ExecutorOptions {
 	 * session's ledger: a function still reaches the parent when the run is placed in a worker.
 	 */
 	journalTaskLabel?: CompletionJournal;
-	/** Set for a per-call `model`; every model the child sends to must stay spawnable. */
+	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
-	/**
-	 * The host named the model (`StructuredSubagentRequest.model`): a request no available model
-	 * matches fails the spawn instead of starting on another model.
-	 */
-	requireRequestedModel?: boolean;
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
 	callerSelectedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -5240,28 +5240,6 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
 	await session.extensionRunner?.emitBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
 }
 
-/**
- * Why a per-call child's patterns resolved to no model: the per-call resolver's reason for a single
- * selector (the preflight-resolved one, unless a spawn hook replaced it), else a generic refusal.
- * `allowedProvider` is the spawn's `models.offline` provider, so an off-provider model names that.
- */
-function unresolvedPerCallModelMessage(
-	patterns: string[],
-	settings: Settings,
-	registry: ModelRegistry,
-	allowedProvider: string | null | undefined,
-): string {
-	if (patterns.length === 1) {
-		try {
-			resolvePerCallModel(patterns[0], settings, registry, undefined, allowedProvider);
-		} catch (error) {
-			if (error instanceof PerCallModelError) return error.message;
-			throw error;
-		}
-	}
-	return `Requested model ${patterns.map(pattern => JSON.stringify(pattern)).join(", ")} is unavailable. Call list_models for the models and role presets you can use; do not substitute another model.`;
-}
-
 /** Inputs of a spawn's {@link createDispatchModelGuard}; each field is plain data or process-wide state. */
 interface DispatchModelGuardInputs {
 	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
@@ -5756,7 +5734,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.perCallModelGrants) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
-			const allowedProvider = cfgOffline.get(settings)
+			// A per-call child honors the operator's `models.offline` even where a project turned it off, as preflight does.
+			const offline = options.perCallModelGrants ? perCallModelOffline(settings) : cfgOffline.get(settings);
+			const allowedProvider = offline
 				? (options.parentActiveProvider ??
 					(options.parentActiveModelPattern
 						? resolveModelOverride([options.parentActiveModelPattern], modelRegistry, settings).model?.provider
@@ -5788,19 +5768,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
-			// A per-call child reports why its requested model cannot run, offline mode included.
 			if (options.perCallModelGrants && !model) {
+				const reason = offline
+					? `offline mode (models.offline) allows only ${allowedProvider ? `the active provider "${allowedProvider}"` : "the caller's active provider, and it has none"}, and no available chat model there has this exact provider/model-id`
+					: "no available chat model has this exact provider/model-id";
 				throw new PerCallModelError(
-					unresolvedPerCallModelMessage(modelPatterns, settings, modelRegistry, allowedProvider),
+					`Requested exact model ${modelPatterns.join(", ")} is unavailable: ${reason}. ${LIST_MODELS_POINTER}`,
 				);
 			}
-			if (cfgOffline.get(settings) && !model) {
+			if (offline && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
-			}
-			if (options.requireRequestedModel && !model) {
-				throw new Error(
-					`Requested model ${modelPatterns.map(pattern => JSON.stringify(pattern)).join(", ")} is unavailable: no available model with credentials matches it. The subagent was not started on another model.`,
-				);
 			}
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
@@ -5816,10 +5793,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					resolvedModel: model.id,
 				});
 			}
-			// Settings or credentials may have changed since preflight (or a spawn hook replaced the
-			// model), so hold the model a per-call child actually starts on before its session exists.
+			// Preflight skips these checks while the registry is cold, so hold the model
+			// a per-call child actually starts on to them before its session exists.
 			if (options.perCallModelGrants && model) {
 				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
+				// Fail here, naming the model, rather than at the child's first request with a generic auth error.
+				const apiKey = await awaitAbortable(modelRegistry.getApiKey(model, id));
+				if (apiKey !== kNoAuth && !isAuthenticated(apiKey)) {
+					throw new PerCallModelError(
+						`Per-call model ${formatModelStringWithRouting(model)} has no working credentials: provider "${model.provider}" returned no API key. ${LIST_MODELS_POINTER}`,
+					);
+				}
 			}
 			// The tagged or exact-name override tier dispatch resolved for this
 			// agent. The session evaluates it against its final model —

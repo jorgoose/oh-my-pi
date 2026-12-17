@@ -380,13 +380,13 @@ export const cfgTaskPerCallModel = register({
 	id: "task.perCallModel",
 	type: "enum",
 	values: ["off", "eval", "on"] as const,
-	default: "on",
+	default: "off",
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Per-Call Model",
 		description:
-			"Whether a subagent call may pick its model: a chat role preset (e.g. smol) or one exact provider/model-id[@upstream][:level] selector for any chat model with credentials, narrowed by enabledModels and task.perCallModelAllow (see the list_models tool). An unavailable model fails the spawn. Project settings can turn it off but not on.",
+			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models the configuration already routes to are accepted. Project settings can turn it off but not on, and never approve a model.",
 		options: [
 			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
 			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
@@ -405,16 +405,6 @@ export function perCallModelEnabled(settings: Settings, invocationKind: "task" |
 		const mode = cfgTaskPerCallModel.get(layers);
 		return mode === "on" || (mode === "eval" && invocationKind === "eval");
 	});
-}
-
-/**
- * `task.perCallModel` as the gate applies it, for messages: the live value, prefixed by the
- * operator's when they differ, since project settings can turn the gate off but never on.
- */
-export function perCallModelSetting(settings: Settings): string {
-	const mode = cfgTaskPerCallModel.get(settings);
-	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
-	return mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
 }
 
 /**
@@ -449,9 +439,32 @@ export const cfgTaskPerCallModelAllow = register({
 		// The editor writes the global layer; hide a project-supplied list so the repository cannot promote it.
 		condition: "perCallModelAllowNotProject",
 		description:
-			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every available chat model. A project list can only narrow this one.",
+			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every model the configuration grants. A project list can only narrow this one.",
 	},
 });
+
+export const cfgTaskPerCallModelCredentialed = register({
+	id: "task.perCallModelCredentialed",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Per-Call Model: Any Credentialed Model",
+		description:
+			"Also approve any chat model with credentials as a per-call model, inside disabledProviders, enabledModels and the per-call allowlist. Only user-level settings can turn it on; project settings can only turn it off.",
+	},
+});
+
+/**
+ * Whether any credentialed chat model may be a per-call model. Like {@link perCallModelEnabled},
+ * the operator's layers must enable it and project or subagent-injected layers can only turn it off.
+ */
+export function perCallModelCredentialedEnabled(settings: Settings): boolean {
+	return (
+		cfgTaskPerCallModelCredentialed.get(settings.grantAuthority()) && cfgTaskPerCallModelCredentialed.get(settings)
+	);
+}
 
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
