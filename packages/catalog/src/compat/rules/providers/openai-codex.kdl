@@ -41,9 +41,16 @@ provider "openai-codex" {
 	// The backend decodes zstd request bodies, as the official client sends.
 	// Its rejection body is undocumented, so any 400/415 re-checks uncompressed.
 	request-encodings "zstd"
-	// Logged-in Codex accounts keep prompt-cache entries with no TTL, so
-	// idle compaction would only discard a prefix that stays warm.
+	// omp does not track expiry for logged-in Codex accounts: no idle
+	// compaction, no "expired" cache marker.
 	prompt-cache-persistent #true
+	// Entries still lapse. Measured on ChatGPT Pro, 2026-10 to 2026-12: reads hit
+	// 8/8 at 2-4h since the last touch, 3/18 at 4-8h, 1/29 at 8-24h. Bounds how
+	// long a changed prompt head is held for a warm cache.
+	prompt-cache {
+		short 14400
+		long 14400
+	}
 
 	seed api="openai-codex-responses" base-url="https://chatgpt.com/backend-api" bundle="always" {
 		model "gpt-6.3-astra" name="GPT-6.3 Astra" {

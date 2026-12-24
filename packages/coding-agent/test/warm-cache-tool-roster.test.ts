@@ -79,9 +79,9 @@ interface SessionOptions {
 
 const FIRST_MODEL = createModel();
 const SECOND_MODEL = createModel("mock-b");
-/** A model whose prompt cache does not expire (ChatGPT sign-in). */
-const PERSISTENT_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
-const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL];
+/** A signed-in Codex model: its cache outlives five minutes, but not a night. */
+const CODEX_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
+const MODELS = [FIRST_MODEL, SECOND_MODEL, CODEX_MODEL];
 
 function newSession(options: SessionOptions = {}): TestSession {
 	const model = options.model ?? FIRST_MODEL;
@@ -277,13 +277,16 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 	describe("after a resume", () => {
 		/** Transcript of a process that sent its first turn with `toolNames` active. */
-		async function liveTranscript(toolNames = ["read", "bash"]): Promise<{
+		async function liveTranscript(
+			toolNames = ["read", "bash"],
+			model?: Model,
+		): Promise<{
 			sessionManager: SessionManager;
 			replyEntryId: string;
 			systemPrompt: string[];
 		}> {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ sessionManager, model });
 			await roster(live, toolNames);
 			await live.session.prompt("first");
 			const reply = sessionManager
@@ -312,6 +315,17 @@ describe("tool roster changes against a warm prompt cache", () => {
 				if (forkPromptCacheKey) expect(resumed.promptCacheKeys[0]).toBe(forkPromptCacheKey);
 			},
 		);
+
+		it("keeps a Codex transcript's head when a tool registers after a restart", async () => {
+			const transcript = await liveTranscript(READ, CODEX_MODEL);
+			const resumed = await resume(transcript.sessionManager, { model: CODEX_MODEL });
+			await roster(resumed);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect(resumed.wireTools[0]).toEqual(READ);
+			expect(requestText(resumed, 0)).toContain(ADDED_NOTICE);
+		});
 
 		/** A transcript whose committed heads another omp version wrote. */
 		async function upgradedTranscript() {
@@ -893,15 +907,31 @@ describe("tool roster changes against a warm prompt cache", () => {
 	});
 
 	it.each([
-		["a persistent cache folds it at once", PERSISTENT_MODEL, BOTH],
-		["a lifetime cache holds it", FIRST_MODEL, READ],
-	] as const)("on a warm model a roster change: %s", async (_label, model, declared) => {
+		["Codex", CODEX_MODEL],
+		["an API model", FIRST_MODEL],
+	] as const)("holds a roster change on a warm model: %s", async (_label, model) => {
 		const harness = await firstTurn({ model });
 
 		await roster(harness);
 		await harness.session.prompt("second");
 
-		expect(harness.wireTools[1]).toEqual(declared);
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+		expect(requestText(harness)).toContain(ADDED_NOTICE);
+	});
+
+	it("folds a held Codex change once the cache has been idle for four hours", async () => {
+		const start = Date.now();
+		const harness = await firstTurn({ model: CODEX_MODEL });
+
+		setSystemTime(new Date(start + 3 * 3_600_000));
+		await roster(harness);
+		await harness.session.prompt("second");
+		expect(harness.wireTools[1]).toEqual(READ);
+
+		setSystemTime(new Date(start + 8 * 3_600_000));
+		await harness.session.prompt("third");
+		expect(harness.wireTools[2]).toEqual(BOTH);
 	});
 
 	it("moves no other model's sent-form epoch on a round trip to a second model", async () => {
