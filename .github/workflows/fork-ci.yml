@@ -1,0 +1,43 @@
+name: Sync fork CI
+
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Preview changes without updating PRs
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'jorgoose/oh-my-pi' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: fork-ci
+      deployment: false
+    steps:
+      # Only run the script from this main commit, never a PR checkout or artifact.
+      - name: Fetch trusted sync script
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/fork_ci.py?ref=$GITHUB_SHA" > "$RUNNER_TEMP/fork_ci.py"
+      - name: Reconcile mirrors and upstream links
+        env:
+          GH_TOKEN: ${{ secrets.FORK_CI_TOKEN }}
+          PREVIEW: ${{ inputs.preview || false }}
+        run: |
+          args=()
+          if [[ "$PREVIEW" != true ]]; then args+=(--apply); fi
+          python3 -I -B "$RUNNER_TEMP/fork_ci.py" "${args[@]}"
