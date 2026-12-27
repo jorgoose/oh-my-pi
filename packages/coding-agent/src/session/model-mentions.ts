@@ -1,6 +1,8 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { type LooseModelResolverOptions, resolveLooseModelMention } from "../config/model-mention-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import modelMentionDescription from "../prompts/agents/model-mention.md" with { type: "text" };
@@ -69,16 +71,26 @@ export interface ModelMentionHost {
 	inheritedAgents?: readonly AgentDefinition[];
 }
 
+/** Opt-in matching beyond exact `provider/id` selectors. */
+export interface ModelMentionRegistryOptions {
+	/** Also accept plain names (`^sonnet`) that identify exactly one model. Default `false`. */
+	allowLooseMentions?: boolean;
+	/** Aliases, role models, and provider order for plain names, read at each resolution. */
+	looseResolverOptions?: () => LooseModelResolverOptions;
+}
+
 /** Owns branch-local pseudonyms for models explicitly tagged by the user. */
 export class ModelMentionRegistry {
 	readonly #host: ModelMentionHost;
+	readonly #options: ModelMentionRegistryOptions;
 	readonly #inheritedAgents: readonly AgentDefinition[];
 	#mentions: ModelMention[] = [];
 	readonly #bySelector = new Map<string, ModelMention>();
 	readonly #agents = new Set<string>();
 
-	constructor(host: ModelMentionHost) {
+	constructor(host: ModelMentionHost, options: ModelMentionRegistryOptions = {}) {
 		this.#host = host;
+		this.#options = options;
 		this.#inheritedAgents = host.inheritedAgents ?? [];
 	}
 
@@ -104,15 +116,23 @@ export class ModelMentionRegistry {
 	/**
 	 * Resolve `provider/id[:level][:speed]` (modifiers in either order) within the session picker's
 	 * model scope. Exact ids win: some contain colons (`qwen3:8b`) or end in a level name
-	 * (`glm-4.7:max`). Levels and speeds the model cannot run stay unresolved.
+	 * (`glm-4.7:max`). Levels and speeds the model cannot run stay unresolved. With
+	 * `allowLooseMentions`, a plain name stands in for `provider/id` when it fits one model.
 	 */
 	resolve(selector: string): ResolvedModelMention | undefined {
 		const scoped = this.#host.scopedModels();
 		const models = scoped.length > 0 ? scoped : this.#host.modelRegistry.getAvailable();
 		const named = (id: string) => models.find(model => formatModelString(model) === id);
-		const { base, thinkingLevel, speed } = splitModelMentionModifiers(selector, id => named(id) !== undefined);
-		const model = named(base);
+		const parts = splitModelMentionModifiers(selector, id => named(id) !== undefined);
+		const { thinkingLevel, speed } = parts;
+		let model = named(parts.base);
+		if (!model && this.#options.allowLooseMentions) {
+			const chatModels = models.filter(candidate => modelKind(candidate) === "chat");
+			const loose = resolveLooseModelMention(parts.base, chatModels, this.#options.looseResolverOptions?.());
+			if (loose.kind === "resolved") model = loose.model;
+		}
 		if (!model) return undefined;
+		const base = formatModelString(model);
 		if (base === selector) return { selector, name: modelMentionDisplayName(model) };
 		const effort = thinkingLevel === AUTO_THINKING ? undefined : thinkingLevel;
 		if (effort && !getSupportedEfforts(model).includes(effort)) return undefined;
