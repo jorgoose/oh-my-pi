@@ -28,8 +28,8 @@ import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
 import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
 import { createVideoPreviewImage, isVideoPath } from "./video-preview";
 
-/** Regex to match @filepath patterns in text */
-const FILE_MENTION_REGEX = /@(?:"([^"]+)"|'([^']+)'|([^\s@]+))/g;
+/** Regex to match @filepath patterns in text. An unquoted path may start with `@`, or contain one after a letter, digit, `_`, `-` or slash. */
+const FILE_MENTION_REGEX = /@(?:"([^"]+)"|'([^']+)'|(@?[^\s@]+(?:(?<=[\p{L}\p{N}_/\\-])@[^\s@]+)*))/gu;
 const LEADING_PUNCTUATION_REGEX = /^[`"'([{<]+/;
 const TRAILING_PUNCTUATION_REGEX = /[)\]}>.,;:!?"'`]+$/;
 const MENTION_BOUNDARY_REGEX = /[\s([{<"'`]/;
@@ -271,11 +271,12 @@ export async function generateFileMentionMessages(
 
 			if (isAudioPath(absolutePath)) {
 				try {
-					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 					const prepared = await prepareAudioContent(absolutePath, {
 						signal: options?.signal,
-						sourcePath: kept?.url ?? absolutePath,
 					});
+					// Only now: a refused recording must not leave a copy behind.
+					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+					const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 					const details = formatAudioDetails(
 						resolvedPath,
 						prepared.meta,
@@ -285,7 +286,7 @@ export async function generateFileMentionMessages(
 					files.push({
 						path: resolvedPath,
 						content: details,
-						audio: prepared.audio,
+						audio,
 					});
 				} catch (error) {
 					const reason = error instanceof AudioError ? error.message : "audio attachment failed";
@@ -304,12 +305,12 @@ export async function generateFileMentionMessages(
 				try {
 					const meta = await probeVideo(absolutePath, options?.signal);
 					if (!meta.videoCodec && meta.audioCodec) {
-						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 						const prepared = await prepareAudioContent(absolutePath, {
 							signal: options?.signal,
-							sourcePath: kept?.url ?? absolutePath,
 							mimeType: audioMimeForPath(absolutePath),
 						});
+						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+						const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 						const details = formatAudioDetails(
 							resolvedPath,
 							prepared.meta,
@@ -319,7 +320,7 @@ export async function generateFileMentionMessages(
 						files.push({
 							path: resolvedPath,
 							content: details,
-							audio: prepared.audio,
+							audio,
 						});
 						continue;
 					}
