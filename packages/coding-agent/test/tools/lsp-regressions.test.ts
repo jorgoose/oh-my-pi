@@ -1035,6 +1035,154 @@ describe("lsp regressions", () => {
 		expect(server.messages("initialize")).toHaveLength(1);
 	});
 
+	it.each([
+		["is cancelled", undefined],
+		["runs out of its own startup time", 50],
+	])("starts the server again for a joined caller when the caller that began the start %s", async (_l, budgetMs) => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, budgetMs, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal);
+		const alsoJoined = lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal);
+		const replacement = fakeServer();
+
+		if (budgetMs === undefined) first.abort(new ToolAbortError());
+
+		await firstOutcome;
+		const client = await joined;
+		expect(client.status).toBe("ready");
+		expect(await alsoJoined).toBe(client);
+		expect(abandoned.killed).toBe(true);
+		expect(replacement.messages("initialize")).toHaveLength(1);
+	});
+
+	it("starts the server again with the joined caller's own configuration", async () => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = lspClient.getOrCreateClient({ ...FAKE_TS, watchFiles: false }, cwd);
+		fakeServer();
+
+		first.abort(new ToolAbortError());
+
+		await firstOutcome;
+		expect((await joined).config.watchFiles).toBe(false);
+	});
+
+	it("does not start the server again for a joined caller once everything is shutting down", async () => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal));
+		const replacement = fakeServer();
+
+		const shutdown = lspClient.shutdownAll();
+		first.abort(new ToolAbortError());
+
+		await Promise.all([shutdown, firstOutcome]);
+		expect(await joined).toBeInstanceOf(ToolAbortError);
+		expect(replacement.spawnCount).toBe(0);
+		expect(lspClient.getActiveClients()).toEqual([]);
+	});
+
+	/** A joined caller whose starter gave up, now waiting for a reload that is still stopping another server. */
+	async function joinedCallerBehindReload(budgetMs?: number) {
+		const stale = fakeServer({}, message => message.method === "shutdown");
+		await startClient({ args: ["stale"] });
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, budgetMs));
+		const reload = lspClient.shutdownStaleClients(cwd, [FAKE_TS]).catch(() => []);
+		const staleShutdown = await stale.waitFor("shutdown");
+		const replacement = fakeServer();
+		first.abort(new ToolAbortError());
+		await firstOutcome;
+		await flush();
+		const finishReload = async () => {
+			stale.reply(staleShutdown, null);
+			await reload;
+		};
+		return { joined, replacement, finishReload };
+	}
+
+	it("does not start the server for a caller still waiting on a reload when everything shut down", async () => {
+		const { joined, replacement, finishReload } = await joinedCallerBehindReload();
+
+		const shutdown = lspClient.shutdownAll();
+		await finishReload();
+		await shutdown;
+
+		expect(String(await joined)).toContain("shut down before fake-lsp started");
+		expect(replacement.spawnCount).toBe(0);
+		expect(lspClient.getActiveClients()).toEqual([]);
+	});
+
+	it("counts the wait for a reload against a joined caller's startup time", async () => {
+		const { joined, replacement, finishReload } = await joinedCallerBehindReload(100);
+
+		expect(await piUtils.withTimeout(joined, 1_000, "the joined caller outlived its budget")).toBeInstanceOf(
+			lspClient.LspRequestTimeoutError,
+		);
+		await finishReload();
+		expect(replacement.spawnCount).toBe(0);
+	});
+
+	it("holds a joined caller to its own startup time without ending the start", async () => {
+		const initialize = Promise.withResolvers<void>();
+		const server = fakeServer({}, async message => {
+			if (message.method === "initialize") await initialize.promise;
+		});
+		const starting = startClient();
+		await server.waitFor("initialize");
+
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, 20));
+
+		expect(await piUtils.withTimeout(joined, 500, "the joined caller outlived its budget")).toBeInstanceOf(
+			lspClient.LspRequestTimeoutError,
+		);
+		initialize.resolve();
+		expect((await starting).status).toBe("ready");
+		expect(server.spawnCount).toBe(1);
+	});
+
+	it("reports a server that fails to start to every caller without starting it again", async () => {
+		const server = installFakeLsp((message, srv) => {
+			if (message.method === "initialize") srv.exit(1);
+		});
+		const outcomes = [1, 2].map(() =>
+			rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal)),
+		);
+
+		for (const outcome of outcomes) expect(String(await outcome)).toContain("LSP server exited");
+		expect(server.spawnCount).toBe(1);
+	});
+
+	it("lets a caller that joined a start leave at once without ending it for the others", async () => {
+		const initialize = Promise.withResolvers<void>();
+		const server = fakeServer({}, async message => {
+			if (message.method === "initialize") await initialize.promise;
+		});
+		const starting = startClient();
+		await server.waitFor("initialize");
+		const caller = new AbortController();
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, caller.signal));
+
+		caller.abort();
+
+		// The server has not answered yet: only the caller's own cancellation can settle this.
+		expect(await piUtils.withTimeout(joined, 500, "the cancelled caller kept waiting")).toBeInstanceOf(
+			ToolAbortError,
+		);
+		initialize.resolve();
+		expect((await starting).status).toBe("ready");
+		expect(server.spawnCount).toBe(1);
+	});
+
 	it("advertises workspace folders and abort-on-failure workspace edits, but not snippet text edits", async () => {
 		const server = fakeServer();
 		await startClient();
@@ -1297,10 +1445,56 @@ describe("lsp regressions", () => {
 			"run#2",
 			'Symbol "run" not found on line 1; nearest: line 3',
 		],
+		[
+			"part of a longer name on the line",
+			"def test_real_packet_counts():\n",
+			1,
+			"test_real",
+			'Symbol "test_real" not found on line 1; only part of "test_real_packet_counts" on line 1',
+		],
+		[
+			"part of longer names on other lines",
+			"rerun();\n\n\nTestRunner();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; only part of "TestRunner" on line 4',
+		],
+		[
+			"part of a name with other letters than ASCII",
+			"const café = 1;\n",
+			1,
+			"ca",
+			'Symbol "ca" not found on line 1; only part of "café" on line 1',
+		],
+		[
+			"part of a long run of data, then of a name",
+			`const key = "${"abcdef01".repeat(1000)}";\nundefine();\n`,
+			1,
+			"def",
+			'Symbol "def" not found on line 1; only part of "undefine" on line 2',
+		],
 	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
 		const filePath = path.join(cwd, "nearest.ts");
 		await Bun.write(filePath, contents);
 		expect(await rejectionOf(resolveSymbolColumn(filePath, line, spec))).toHaveProperty("message", message);
+	});
+
+	it("names the longer name when code actions get part of one", async () => {
+		const filePath = path.join(cwd, "counts.ts");
+		await Bun.write(filePath, "function test_real_packet_counts() {}\n");
+		fakeServer({ codeActionProvider: true });
+		useServers({ "fake-lsp": FAKE_TS });
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 1,
+			symbol: "test_real",
+		});
+		expect(textResult(result)).toContain(
+			'Symbol "test_real" not found on line 1; only part of "test_real_packet_counts" on line 1',
+		);
+		expect(result.isError).toBe(true);
 	});
 
 	it("feeds document symbol identifier lines into references after Javadoc and annotations", async () => {
@@ -1334,6 +1528,15 @@ describe("lsp regressions", () => {
 		const references = await runLsp({ action: "references", file: filePath, line, symbol: "freezeCoupon" });
 		expect(references).toContain("Found 1 reference(s)");
 		expect(references).toContain("Example.java:5");
+
+		const missing = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "references",
+			file: filePath,
+			line,
+			symbol: "absent",
+		});
+		expect(textResult(missing)).toContain('Symbol "absent" not found');
+		expect(missing.isError).toBe(true);
 	});
 
 	it("filters and deduplicates workspace symbols by query", () => {
@@ -1901,7 +2104,24 @@ describe("lsp regressions", () => {
 		expect(output).toContain("unverified: untouched.ts");
 	});
 
-	it("reports failure when every applicable diagnostics server fails (#8377)", async () => {
+	it("reports failure only when no server handles any file to diagnose", async () => {
+		await initTheme();
+		await Bun.write(path.join(cwd, "first.ts"), "export {};\n");
+		useServers({
+			lint: { ...FAKE_TS, createClient: () => ({ format: async (_file, text) => text, lint: async () => [] }) },
+		});
+		const lsp = new LspTool(makeLspSession(cwd));
+
+		const unhandled = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled" });
+		expect(textResult(unhandled)).toContain("No language server handles .unhandled files");
+		expect(unhandled.isError).toBe(true);
+
+		const mixed = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled;first.ts" });
+		expect(textResult(mixed)).toContain("first.ts: no issues");
+		expect(mixed.isError).not.toBe(true);
+	});
+
+	it("reports failure when every server fails to diagnose (#8377), reload or list capabilities", async () => {
 		await initTheme();
 		const target = path.join(cwd, "target.ts");
 		await Bun.write(target, "export const target = 1;\n");
@@ -1912,8 +2132,17 @@ describe("lsp regressions", () => {
 
 		// A total server failure must not masquerade as a clean file.
 		expect(result.details?.success).toBe(false);
+		expect(result.isError).toBe(true);
 		expect(textResult(result)).toContain("all language servers failed");
 		expect(textResult(result)).toContain("broken");
+
+		const reload = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+		expect(textResult(reload)).toContain("Failed to reload broken");
+		expect(reload.isError).toBe(true);
+
+		const capabilities = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "capabilities" });
+		expect(textResult(capabilities)).toContain("broken: failed to start (server exited with code 7)");
+		expect(capabilities.isError).toBe(true);
 	});
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
@@ -1962,6 +2191,7 @@ describe("lsp regressions", () => {
 		);
 
 		expect(result.details).toMatchObject({ success: true, serverName: "healthy" });
+		expect(result.isError).not.toBe(true);
 		const output = textResult(result);
 		expect(output).toContain("TargetSymbol");
 		expect(output).toContain("Server failures:");
@@ -3342,6 +3572,16 @@ describe("lsp regressions", () => {
 		expect(first).toContain("Fix fix-5");
 		expect(first).not.toContain("stale-40");
 
+		const unmatched = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 5,
+			query: "Remove unused import",
+			apply: true,
+		});
+		expect(textResult(unmatched)).toContain('No code action matches "Remove unused import"');
+		expect(unmatched.isError).toBe(true);
+
 		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
 		expect(applied).toContain('Applied "Fix fix-5"');
 		expect((await Bun.file(filePath).text()).split("\n")[4]).toBe("const good5 = 1;");
@@ -3983,6 +4223,18 @@ describe("lsp regressions", () => {
 		);
 		expect(output).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
 		expect(output).toContain("Reloaded fake-lsp");
+	});
+
+	it("workspace reload succeeds when it only stops a server the config no longer has", async () => {
+		const server = fakeServer();
+		await startClient();
+		useServers({});
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+
+		expect(server.messages("shutdown")).toHaveLength(1);
+		expect(textResult(result)).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
+		expect(result.isError).not.toBe(true);
 	});
 
 	it("file reload switches from a removed local binary to PATH without stopping another checkout's server", async () => {

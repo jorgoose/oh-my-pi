@@ -12,6 +12,7 @@ import {
 	ptree,
 	stableStringifyJson,
 	untilAborted,
+	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
@@ -102,8 +103,15 @@ interface PendingClient {
 	cwd: string;
 	config: ServerConfig;
 	token: symbol;
+	/**
+	 * Whether the caller that began this start gave up on it (cancelled, or out of its own time):
+	 * a failure that says nothing about the server.
+	 */
+	abandoned(): boolean;
 }
 const clientLocks = new Map<string, PendingClient>();
+/** Bumped by {@link shutdownAll}: a caller that was already waiting must not start a server after it. */
+let shutdownEpoch = 0;
 const invalidatedClientKeys = new Set<string>();
 const clientReloadBarriers = new Map<string, Promise<unknown>>();
 const fileOperationLocks = new Map<string, Promise<void>>();
@@ -1610,6 +1618,18 @@ async function waitForRustAnalyzerWorkspace(client: LspClient, signal?: AbortSig
 	}
 }
 
+/** Whether rust-analyzer says that no crate it loaded contains `uri`; `false` when it does not answer in time. */
+export async function lacksRustCrate(client: LspClient, uri: string, signal?: AbortSignal): Promise<boolean> {
+	const status = await sendRequest(
+		client,
+		"rust-analyzer/analyzerStatus",
+		{ textDocument: { uri } },
+		signal,
+		client.config.workspaceReadyTimings?.statusRequestTimeoutMs ?? RUST_ANALYZER_STATUS_REQUEST_TIMEOUT_MS,
+	).catch(() => undefined);
+	return typeof status === "string" && status.includes("Does not belong to any crate");
+}
+
 const PROJECT_LOAD_TIMEOUT_MS = 15_000;
 
 /**
@@ -1776,6 +1796,29 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 }
 
 /**
+ * The program to start for `command`. rustup's `rust-analyzer` is a proxy that exports
+ * `RUSTUP_TOOLCHAIN`, which ties every Cargo the server runs to the toolchain of `cwd`: a
+ * checkout that pins another one then fails to load. The program behind it leaves the
+ * choice to each checkout.
+ */
+async function behindRustupProxy(command: string, cwd: string, signal?: AbortSignal): Promise<string> {
+	// A proxy is a link to the `rustup` next to it.
+	const rustup = path.join(path.dirname(command), process.platform === "win32" ? "rustup.exe" : "rustup");
+	const [proxy, target] = await Promise.all(
+		[command, rustup].map(file => fs.stat(file, { bigint: true }).catch(() => undefined)),
+	);
+	if (!proxy || proxy.ino !== target?.ino || proxy.dev !== target.dev) return command;
+	const { exitCode, stdout } = await ptree.exec([rustup, "which", path.basename(command, ".exe")], {
+		cwd,
+		// The proxy itself installs or reports a missing toolchain.
+		env: { ...Bun.env, RUSTUP_AUTO_INSTALL: "0" },
+		signal,
+		allowNonZero: true,
+	});
+	return (exitCode === 0 && stdout.trim()) || command;
+}
+
+/**
  * Environment that activates the Python virtual environment in `dir` (`.venv` or
  * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
  * interpreter they find on PATH; pyright does not look for a project venv on its own.
@@ -1814,9 +1857,7 @@ export async function getOrCreateClient(
 
 	// Check if another coroutine is already creating this client
 	const existingLock = clientLocks.get(key);
-	if (existingLock) {
-		return existingLock.promise;
-	}
+	if (existingLock) return joinPendingClient(existingLock, config, cwd, initTimeoutMs, signal);
 	if (invalidatedClientKeys.has(key)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
@@ -1824,8 +1865,10 @@ export async function getOrCreateClient(
 	// Do not start a fresh identity until superseded processes are confirmed stopped.
 	const reloadBarrier = clientReloadBarriers.get(path.resolve(cwd));
 	if (reloadBarrier) {
+		const epoch = shutdownEpoch;
+		const deadline = startupDeadline(initTimeoutMs);
 		try {
-			await untilAborted(signal, reloadBarrier);
+			await untilStartupDeadline(reloadBarrier, initTimeoutMs, signal);
 		} catch (error) {
 			throwIfAborted(signal);
 			throw error;
@@ -1836,11 +1879,19 @@ export async function getOrCreateClient(
 			maybeStartIdleChecker(clientAfterReload);
 			return clientAfterReload;
 		}
+		const remainingMs = remainingStartupMs(deadline);
 		const lockAfterReload = clientLocks.get(key);
-		if (lockAfterReload) return lockAfterReload.promise;
+		if (lockAfterReload) return joinPendingClient(lockAfterReload, config, cwd, remainingMs, signal);
 		if (invalidatedClientKeys.has(key)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
+		if (epoch !== shutdownEpoch) {
+			throw new Error(`LSP servers were shut down before ${config.command} started`);
+		}
+		if (initTimeoutMs !== undefined && remainingMs !== undefined && remainingMs <= 0) {
+			throw new LspRequestTimeoutError("initialize", initTimeoutMs);
+		}
+		initTimeoutMs = remainingMs;
 	}
 
 	// Fail fast on a recent deterministic init failure instead of re-spawning
@@ -1855,8 +1906,9 @@ export async function getOrCreateClient(
 
 	// Create new client with lock
 	const lockToken = Symbol();
+	let shortBudgetSpent = false;
 	const clientPromise = (async () => {
-		const baseCommand = config.resolvedCommand ?? config.command;
+		const baseCommand = await behindRustupProxy(config.resolvedCommand ?? config.command, cwd, signal);
 		const baseArgs = config.args ?? [];
 		// Sent in both the daemon open params and `initialize`: a reused shared server
 		// answers `initialize` from cache, so the daemon keys servers on these options.
@@ -2012,6 +2064,8 @@ export async function getOrCreateClient(
 			// Short warmup/writethrough budgets don't prove the server is broken.
 			if (initTimeoutMs === undefined || !startup.signal.aborted || startupMs === LSP_STARTUP_MAX_MS) {
 				initFailures.set(key, { at: Date.now(), message });
+			} else {
+				shortBudgetSpent = true;
 			}
 			throw new Error(message, { cause: err });
 		} finally {
@@ -2023,8 +2077,58 @@ export async function getOrCreateClient(
 		if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 	});
 
-	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
+	clientLocks.set(key, {
+		promise: clientPromise,
+		cwd,
+		config,
+		token: lockToken,
+		abandoned: () => shortBudgetSpent || signal?.aborted === true,
+	});
 	return clientPromise;
+}
+
+function startupDeadline(initTimeoutMs: number | undefined): number | undefined {
+	return initTimeoutMs === undefined ? undefined : performance.now() + initTimeoutMs;
+}
+
+function remainingStartupMs(deadline: number | undefined): number | undefined {
+	return deadline === undefined ? undefined : Math.ceil(deadline - performance.now());
+}
+
+/** Wait for `promise` for as long as the caller's own `signal` and `initTimeoutMs` allow. */
+function untilStartupDeadline<T>(promise: Promise<T>, initTimeoutMs?: number, signal?: AbortSignal): Promise<T> {
+	return untilAborted(
+		signal,
+		initTimeoutMs === undefined
+			? promise
+			: withTimeout(promise, initTimeoutMs, new LspRequestTimeoutError("initialize", initTimeoutMs)),
+	);
+}
+
+/**
+ * Wait for the client another caller is starting, for as long as this caller's own `signal` and
+ * `initTimeoutMs` allow. When the other caller gives up, which ends its start, this one starts the
+ * server itself in the time it has left.
+ */
+async function joinPendingClient(
+	pending: PendingClient,
+	config: ServerConfig,
+	cwd: string,
+	initTimeoutMs?: number,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	const epoch = shutdownEpoch;
+	const deadline = startupDeadline(initTimeoutMs);
+	try {
+		return await untilStartupDeadline(pending.promise, initTimeoutMs, signal);
+	} catch (error) {
+		throwIfAborted(signal);
+		const remainingMs = remainingStartupMs(deadline);
+		if (!pending.abandoned() || epoch !== shutdownEpoch || (remainingMs !== undefined && remainingMs <= 0)) {
+			throw error;
+		}
+		return getOrCreateClient(config, cwd, remainingMs, signal);
+	}
 }
 
 /** Return an active or already-starting client without starting a language server. */
@@ -3060,6 +3164,7 @@ function writeNotification(client: LspClient, method: string, params: unknown, s
  * Shutdown all LSP clients.
  */
 export async function shutdownAll(): Promise<void> {
+	shutdownEpoch++;
 	stopIdleChecker();
 	invalidatedClientKeys.clear();
 	clientReloadBarriers.clear();
