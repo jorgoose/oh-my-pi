@@ -50,7 +50,12 @@ import type {
 	Usage,
 	UserMessage,
 } from "../types";
-import { getPremiumServiceTierRequests, parseServiceTier, serviceTierOffersByAccount } from "../types";
+import {
+	getPremiumServiceTierRequests,
+	getServiceTierCostMultiplier,
+	parseServiceTier,
+	serviceTierOffersByAccount,
+} from "../types";
 import {
 	clampOpenAIResponsesImageDetailForReplay,
 	createOpenAIResponsesHistoryPayload,
@@ -329,13 +334,14 @@ const CODEX_WEBSOCKET_RETRY_BUDGET = Number($env.PI_CODEX_WEBSOCKET_RETRY_BUDGET
 const CODEX_WEBSOCKET_RETRY_DELAY_MS = Number($env.PI_CODEX_WEBSOCKET_RETRY_DELAY_MS || CODEX_RETRY_DELAY_MS);
 const CODEX_WEBSOCKET_TRANSPORT_ERROR_PREFIX = "Codex websocket transport error";
 // The native-lane steering rejection is replayable: the session stops steering
-// first, so the replay cannot trip it again. `upstream_stream_truncated` is a
-// gateway's in-band stand-in for a cut upstream stream — the same failure as an
-// EOF before the terminal event, which already retries.
+// first, so the replay cannot trip it again. `upstream_stream_truncated` and
+// `upstream_stream_break` are gateways' in-band stand-ins for a cut upstream
+// stream — the same failure as an EOF before the terminal event, which already retries.
 const CODEX_RETRYABLE_EVENT_CODES = new Set([
 	"model_error",
 	"server_error",
 	"internal_error",
+	"upstream_stream_break",
 	"upstream_stream_truncated",
 	AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
 ]);
@@ -1234,19 +1240,6 @@ function unrollCodexComputerToolResult(message: ToolResultMessage): ToolResultMe
 	return result;
 }
 
-function getCodexServiceTierCostMultiplier(
-	model: Pick<Model<"openai-codex-responses">, "serviceTierCost">,
-	serviceTier: ServiceTier | "default" | undefined,
-): number {
-	// The subscription route draws on included plan usage, so its cost is the
-	// usage-equivalent: each tier's multiplier comes from the catalog table, which
-	// uses OpenAI's included-usage rates (GPT-6 Astra: Fast 2.5x, Ultrafast 8x;
-	// GPT-6.2: Fast 2x, Ultrafast 6x). A tier with no entry stays at 1x rather
-	// than an invented multiplier.
-	if (serviceTier !== "flex" && serviceTier !== "priority" && serviceTier !== "ultrafast") return 1;
-	return model.serviceTierCost?.[serviceTier] ?? 1;
-}
-
 /**
  * The tier a Codex turn was served at. The Codex backend echoes
  * `service_tier: "default"` on turns it serves at the sent tier (a `priority`
@@ -1263,6 +1256,12 @@ function resolveCodexCostServiceTier(res: ServiceTier | undefined, req?: unknown
 	return parseServiceTier(req) ?? "default";
 }
 
+/**
+ * The subscription route draws on included plan usage, so its cost is the
+ * usage-equivalent: the catalog's Codex tier multipliers are OpenAI's
+ * included-usage rates (GPT-6 Astra: Fast 2.5x, Ultrafast 8x; GPT-6.2: Fast 2x,
+ * Ultrafast 6x).
+ */
 function applyCodexServiceTierPricing(
 	model: Pick<Model<"openai-codex-responses">, "provider" | "api" | "identity" | "serviceTierCost">,
 	usage: AssistantMessage["usage"],
@@ -1271,7 +1270,7 @@ function applyCodexServiceTierPricing(
 ): ServiceTier {
 	const resolvedTier = resolveCodexCostServiceTier(resTier, reqTier) ?? "default";
 	usage.premiumRequests ??= getPremiumServiceTierRequests(resolvedTier, model, { served: true });
-	const multiplier = getCodexServiceTierCostMultiplier(model, resolvedTier);
+	const multiplier = getServiceTierCostMultiplier(model, resolvedTier);
 	if (multiplier === 1) return resolvedTier;
 	scaleUsageCost(usage, multiplier);
 	return resolvedTier;
@@ -2274,6 +2273,7 @@ class CodexStreamProcessor {
 	startTime: number;
 	/** The request's tools: a custom tool call's input is read through its format ({@link customToolInput}). */
 	tools: readonly Tool[] | undefined;
+	history: Context["messages"];
 	firstTokenTime?: number;
 	/** Submits caller steering to the response currently streaming. */
 	#steerPump?: CodexSteerPump;
@@ -2292,6 +2292,7 @@ class CodexStreamProcessor {
 		requestContext: CodexRequestContext;
 		startTime: number;
 		tools: readonly Tool[] | undefined;
+		history: Context["messages"];
 	}) {
 		this.runtime = init.runtime;
 		this.model = init.model;
@@ -2302,6 +2303,7 @@ class CodexStreamProcessor {
 		this.requestContext = init.requestContext;
 		this.startTime = init.startTime;
 		this.tools = init.tools;
+		this.history = init.history;
 	}
 
 	/**
@@ -2847,8 +2849,15 @@ class CodexStreamProcessor {
 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
 
 		populateResponsesUsageFromResponse(output, usage);
+		if (
+			usage?.input_tokens &&
+			usage.input_tokens_details?.cached_tokens === undefined &&
+			usage.prompt_cache_hit_tokens === undefined
+		) {
+			output.usage.cacheReadMissing = true;
+		}
 		if (response && "input_transformations" in response) {
-			recordResponsesInputTransformations(output, response.input_transformations);
+			recordResponsesInputTransformations(output, response.input_transformations, this.history);
 		}
 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
 		if (responseId) {
@@ -3495,6 +3504,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				requestContext,
 				startTime,
 				tools: context.tools,
+				history: context.messages,
 			});
 
 			const completion = await processingContext.process();

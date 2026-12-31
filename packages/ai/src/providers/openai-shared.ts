@@ -59,6 +59,7 @@ import {
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
+	getServiceTierCostMultiplier,
 	parseServiceTier,
 	type ServiceTier,
 	type StopReason,
@@ -445,34 +446,7 @@ export function applyOpenAIServiceTier(
 	params.service_tier = serviceTier;
 }
 
-/**
- * Standard OpenAI Responses service-tier cost multipliers. The non-Codex
- * Responses path bills the tier it was served (or requested): Flex processing is
- * half price; Priority (Fast mode) is a 2x premium. Codex bills the same tiers
- * with its own table (Fast is 2.5x, or 2x on GPT-6.2) and applies that separately.
- * `ultrafast` has no API-generic default — only models with a published
- * ultrafast price carry a `serviceTierCost.ultrafast` entry (GPT-6 Astra and
- * GPT-6.1 Sol at 6x, GPT-6.2 at 3x) and everything else stays at 1x rather than
- * an invented multiplier.
- */
-function getOpenAIResponsesServiceTierCostMultiplier(
-	model: Pick<Model, "serviceTierCost">,
-	tier: string | null | undefined,
-): number {
-	const resolvedMultiplier =
-		tier === "flex" || tier === "priority" || tier === "ultrafast" ? model.serviceTierCost?.[tier] : undefined;
-	if (resolvedMultiplier !== undefined) return resolvedMultiplier;
-	switch (tier) {
-		case "flex":
-			return 0.5;
-		case "priority":
-			return 2;
-		default:
-			return 1;
-	}
-}
-
-/** Multiplies every cost component by `multiplier` and re-totals them; shared by the Codex and standard service-tier pricing. */
+/** Multiplies every cost component by `multiplier` and re-totals them. */
 export function scaleUsageCost(usage: Usage, multiplier: number): void {
 	usage.cost.input *= multiplier;
 	usage.cost.output *= multiplier;
@@ -509,7 +483,7 @@ export function applyOpenAIResponsesServiceTierCost(
 	// requested tier when the response omits the echo entirely.
 	const served = parseServiceTier(responseServiceTier) ?? requestServiceTier ?? undefined;
 	usage.premiumRequests ??= getPremiumServiceTierRequests(served, model);
-	const multiplier = getOpenAIResponsesServiceTierCostMultiplier(model, served);
+	const multiplier = getServiceTierCostMultiplier(model, served);
 	if (multiplier === 1) return served;
 	scaleUsageCost(usage, multiplier);
 	return served;
@@ -1583,6 +1557,7 @@ export function isCompiledGrammarTooLargeStrictError(
 
 interface StrictToolsRetryContext {
 	model: OpenAIModelIdentity;
+	/** A tool went out `strict` or with an argument grammar. */
 	strictToolsApplied: boolean;
 	tools: Tool[] | undefined;
 }
@@ -1631,7 +1606,7 @@ export function shouldRetryWithoutStrictTools(
 		.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
 		.join("\n");
 	if (
-		/wrong_api_format|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
+		/wrong_api_format|x-grammar|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
 			messageParts,
 		)
 	) {
@@ -4056,7 +4031,11 @@ export function finalizeCustomToolCallInputDone(
  * GPT-6.2 the API removes reasoning items that follow an edited or inserted
  * prefix and reports each removal with reason `prefix_mismatch`.
  */
-export function recordResponsesInputTransformations(output: AssistantMessage, value: unknown): void {
+export function recordResponsesInputTransformations(
+	output: AssistantMessage,
+	value: unknown,
+	history?: readonly Message[],
+): void {
 	if (!Array.isArray(value)) return;
 	const transformations: ProviderInputTransformation[] = [];
 	for (const entry of value) {
@@ -4065,7 +4044,19 @@ export function recordResponsesInputTransformations(output: AssistantMessage, va
 	}
 	if (transformations.length === 0) return;
 	output.inputTransformations = transformations;
-	const removed = transformations.filter(transformation => transformation.reason === "prefix_mismatch");
+	// The server repeats its removals on every replay; warn only about those the
+	// previous finished reply from this model did not already report.
+	const previous = history?.findLast(
+		(message): message is AssistantMessage =>
+			message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error",
+	);
+	const reported = new Set<unknown>();
+	if (previous?.api === output.api && previous.provider === output.provider && previous.model === output.model) {
+		for (const old of previous.inputTransformations ?? []) {
+			if (old.reason === "prefix_mismatch" && typeof old.id === "string" && old.id) reported.add(old.id);
+		}
+	}
+	const removed = transformations.filter(change => change.reason === "prefix_mismatch" && !reported.has(change.id));
 	if (removed.length === 0) return;
 	logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
 		model: output.model,
@@ -4086,6 +4077,8 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
 }
 
 export interface ProcessResponsesStreamOptions {
+	/** Prior replies let repeated prefix removals stay in the response without warning again. */
+	history?: readonly Message[];
 	onFirstToken?: () => void;
 	onOutputItemDone?: (item: ResponseOutputItem) => void;
 	/**
@@ -4796,7 +4789,7 @@ export async function processResponsesStream<TApi extends Api>(
 				// terminal event, a sibling of `response`.
 				applyCopilotUsageFrame(output.usage, terminalEvent);
 			}
-			recordResponsesInputTransformations(output, response?.input_transformations);
+			recordResponsesInputTransformations(output, response?.input_transformations, options?.history);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
 			const echo = (response as { service_tier?: unknown } | undefined)?.service_tier;
