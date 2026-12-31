@@ -20,6 +20,7 @@ import {
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
@@ -56,6 +57,7 @@ import {
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
+	subagentModelFilter,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
@@ -107,12 +109,13 @@ import {
 	PromptDroppedError,
 	type PromptOptions,
 } from "../session/agent-session";
-import { isLocalAgentSession } from "../session/agent-session-handle";
+import { type InheritedContext, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
+import type { CompactionBoundaries } from "../session/context-usage";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -125,10 +128,10 @@ import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
 	capEffortCeilingAtParent,
-	clampThinkingLevelToCeiling,
 	effortCeilingFor,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
+	resolveThinkingLevelForModelWithinCeiling,
 	type TaskEffort,
 	type ThinkingLevelCeiling,
 } from "../thinking/levels";
@@ -187,7 +190,14 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+import {
+	assertPerCallModelApproved,
+	LIST_MODELS_POINTER,
+	offlinePerCallModelReason,
+	PerCallModelError,
+	type PerCallModelGrants,
+	unmatchedPerCallModelReason,
+} from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -759,6 +769,8 @@ export interface ExecutorOptions {
 	 * and the agent's transcript places it.
 	 */
 	rootSessionId?: string;
+	/** `instanceKey` of the top-level session the agent ends with (`AgentRef.ownerKey`). */
+	ownerKey?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/** This spawn's place among the subagents its parent starts together; its first request writes or awaits their shared head. */
@@ -2088,6 +2100,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
 	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
 	let lastEmittedProgress: AgentProgress | undefined;
+	let compactionBoundaries: CompactionBoundaries | null | undefined;
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
 	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
@@ -2175,6 +2188,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
 		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
 		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		// A switched-to model that has not answered yet is not the one `progress` describes: keep the last positions.
+		const model = activeSession?.model;
+		if (activeSession && model && formatModelStringWithRouting(model) === progress.resolvedModelIdentity) {
+			compactionBoundaries = activeSession.compactionBoundaries;
+		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
 		onProgress?.({ ...progress });
@@ -2187,6 +2205,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			detached: args.detached,
 			assignment,
 			progress: { ...progress },
+			compactionBoundaries,
 			sessionFile: args.sessionFile,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
@@ -5332,6 +5351,25 @@ interface DispatchModelGuardInputs {
 }
 
 /**
+ * True when `models.offline` alone hides a per-call selector: it resolves exactly, as the spawn does, to an
+ * otherwise available chat model on an enabled provider other than `allowedProvider`. A model missing for
+ * another reason (no credentials, not a chat model, disabled provider) keeps that reason.
+ */
+function offlineHidesPerCallModel(
+	modelPatterns: string[],
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+	allowedProvider: string | null,
+): boolean {
+	const enabled = subagentModelFilter(settings, undefined);
+	const chat = modelRegistry
+		.getAvailable("all")
+		.filter(model => modelKind(model) === "chat" && (!enabled || enabled(model)));
+	const { model } = resolveModelOverride(modelPatterns, { getAvailable: () => chat }, settings, { exactOnly: true });
+	return model !== undefined && model.provider !== allowedProvider;
+}
+
+/**
  * Dispatch-model guard for a spawn's {@link SubagentSessionSpec}. The spec outlives the run inside
  * the lifecycle reviver, so the guard is built at module scope: a closure created inside the run
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
@@ -5516,7 +5554,9 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
  * one, the skills it admits plus each autoloaded skill it excludes, added hidden (`hide`) so the injected body's
  * `skill://` references still resolve.
  */
-function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
+function subagentSkills(
+	options: Pick<ExecutorOptions, "skills" | "agent" | "autoloadSkills">,
+): ExecutorOptions["skills"] {
 	const { skills, agent, autoloadSkills } = options;
 	if (skills === undefined || agent.skills === undefined) return skills;
 	const allowed = filterSkillsByAllowlist(skills, agent.skills);
@@ -5524,6 +5564,29 @@ function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 		.filter(skill => !allowed.some(kept => kept.name === skill.name))
 		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
 	return unlisted.length === 0 ? allowed : [...allowed, ...unlisted];
+}
+
+/**
+ * How a live child takes its parent's context on a reload: only what its spawn handed it, narrowed as at the
+ * spawn. The spec keeps the result, so a warm revive starts from it too; a cold revive restores an allowlisted
+ * child's skills by the names `session_init` recorded at the spawn.
+ */
+function trackInheritedContext(spec: SubagentSessionSpec, run: ExecutorOptions): void {
+	const { agent } = run;
+	const autoload = new Set(run.autoloadSkills?.map(skill => skill.name));
+	spec.options.inheritContext = parent => {
+		const { options } = spec;
+		const autoloadSkills = parent.skills?.filter(skill => autoload.has(skill.name));
+		const taken: InheritedContext = {
+			rules: options.rules && parent.rules,
+			contextFiles: options.contextFiles && parent.contextFiles,
+			skills: options.skills && subagentSkills({ skills: parent.skills, agent, autoloadSkills }),
+		};
+		options.rules = taken.rules ?? options.rules;
+		options.contextFiles = taken.contextFiles ?? options.contextFiles;
+		options.skills = taken.skills ?? options.skills;
+		return taken;
+	};
 }
 
 /**
@@ -5849,6 +5912,22 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			// A per-call caller learns why its exact model is missing rather than the generic offline error.
+			if (options.perCallModelGrants && !model) {
+				const reason =
+					allowedProvider !== undefined &&
+					offlineHidesPerCallModel(modelPatterns, modelRegistry, settings, allowedProvider)
+						? offlinePerCallModelReason(allowedProvider)
+						: unmatchedPerCallModelReason(
+								modelPatterns[0],
+								modelRegistry.getAvailable("all"),
+								modelRegistry.getAll(),
+								settings,
+							);
+				throw new PerCallModelError(
+					`Requested exact model ${modelPatterns.join(", ")} is unavailable: ${reason}. ${LIST_MODELS_POINTER}`,
+				);
+			}
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5871,11 +5950,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						);
 					}
 				}
-			}
-			if (options.perCallModelGrants && !model) {
-				throw new PerCallModelError(
-					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
-				);
 			}
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
@@ -5968,9 +6042,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				options.effort !== undefined && !perCallLevel
 					? resolveTaskEffortLevel(model, options.effort, modelEffortCeiling)
 					: undefined;
+			const resolveSpawnLevel = (level: ConfiguredThinkingLevel | undefined) =>
+				resolveThinkingLevelForModelWithinCeiling(model, level, modelEffortCeiling) ?? level;
 			const explicitLevel =
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
-					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
+					? resolveSpawnLevel(resolvedThinkingLevel)
 					: resolvedThinkingLevel;
 			if (model) {
 				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
@@ -5983,11 +6059,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			// Precedence: a parent thinking `off` > per-call `:level` > caller `effort` > explicit `:level`
 			// suffix on the resolved model pattern > agent-definition default (e.g. task's `auto`) >
-			// pattern-derived level. The session clamps whichever wins to `spawnEffortCeiling`.
-			const effectiveThinkingLevel =
+			// pattern-derived level. Whichever concrete level wins is clamped to `spawnEffortCeiling`;
+			// `auto` keeps its provisional and per-turn picks capped inside the session.
+			const selectedThinkingLevel =
 				parentThinking === ThinkingLevel.Off
 					? ThinkingLevel.Off
 					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
+			const effectiveThinkingLevel =
+				selectedThinkingLevel === AUTO_THINKING ? selectedThinkingLevel : resolveSpawnLevel(selectedThinkingLevel);
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -6221,6 +6300,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentSessionKey: options.parentSessionKey,
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
+					ownerKey: options.ownerKey,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
@@ -6254,6 +6334,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					reviving: false,
 				},
 			};
+
+			trackInheritedContext(sessionSpec, options);
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			if (options.parentArtifactManager) {
