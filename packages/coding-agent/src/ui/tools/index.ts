@@ -1,12 +1,12 @@
 /** Registers every built-in tool presenter (each module registers itself on import). */
 import "./bash";
-import "./tool-command";
 import "./ask";
 import "./grep";
 import "./glob";
 import "./find";
 import "./lsp";
 import "./web-search";
+import "./media-gen";
 import "./memory";
 import "./autoresearch";
 import "./goal";
