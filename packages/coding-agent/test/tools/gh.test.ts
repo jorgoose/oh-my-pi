@@ -21,8 +21,15 @@ import {
 	tryResolveCurrentRepoFresh,
 } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import { sanitizeRemoteName } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checkout";
+import {
+	buildSyntheticDiffSection,
+	fetchPrDiffFresh,
+	parseDiffHeaderToken,
+	parsePrDiffHeaderPaths,
+} from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
 import { getCached, putCached, resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import * as forgeCli from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
@@ -243,6 +250,49 @@ describe("sanitizeRemoteName", () => {
 });
 
 describe("parsePrUnifiedDiff", () => {
+	const cafe = String.raw`caf\303\251.ts`;
+	const header = `diff --git "a/${cafe}" "b/${cafe}"`;
+
+	it("decodes UTF-8 bytes without moving the SDK token cursor", () => {
+		const token = `"a/${cafe}"`;
+		expect(parseDiffHeaderToken(`${token} next`, 0)).toEqual({ value: "a/café.ts", nextIndex: token.length });
+		expect(parsePrDiffHeaderPaths(header)).toEqual({ oldPath: "café.ts", newPath: "café.ts" });
+	});
+
+	it("keeps CRLF sections sliceable and resolves quoted rename metadata and ambiguous binary paths", () => {
+		const rename = `diff --git a/old b/new\r\nrename from "${cafe}"\r\nrename to "new\\tname.ts"\r\n`;
+		const binary =
+			"diff --git a/dir b/file.ts b/dir b/file.ts\r\nBinary files a/dir b/file.ts and b/dir b/file.ts differ\r\n";
+		const { files, unified } = parsePrUnifiedDiff(rename + binary);
+		expect(files).toMatchObject([
+			{ path: "new\tname.ts", oldPath: "café.ts", changeType: "renamed" },
+			{ path: "dir b/file.ts", changeType: "binary", additions: 0, deletions: 0 },
+		]);
+		expect(files[1]?.oldPath).toBeUndefined();
+		expect(files.map(file => unified.slice(file.startOffset, file.endOffset))).toEqual([rename, binary]);
+	});
+
+	it("uses the surviving marker path and counts only hunk changes on additions and deletions", () => {
+		const added = `diff --git a/x b/x\n--- /dev/null\n+++ "b/${cafe}"\n@@ -0,0 +1 @@\n+new\n`;
+		const removed =
+			"diff --git a/y b/y\ndeleted file mode 100644\n--- a/old name\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+		expect(parsePrUnifiedDiff(added + removed).files).toMatchObject([
+			{ path: "café.ts", changeType: "added", additions: 1, deletions: 0 },
+			{ path: "old name", changeType: "deleted", additions: 0, deletions: 1 },
+		]);
+	});
+
+	it("round-trips synthetic rename records without splitting embedded newlines into sections", () => {
+		const oldPath = 'old"\\name.ts';
+		const path = "new\ndiff --git a/x b/x";
+		const section = buildSyntheticDiffSection({ filename: path, previous_filename: oldPath })!;
+		expect(parsePrUnifiedDiff(section).files).toMatchObject([{ oldPath, path, changeType: "renamed" }]);
+	});
+
+	it("decodes octal UTF-8 in header-only paths", () => {
+		expect(parsePrUnifiedDiff(header).files[0]?.path).toBe("café.ts");
+	});
+
 	it.each([
 		[
 			"quoted diff headers",
@@ -391,6 +441,56 @@ describe("GitHub command runner", () => {
 		);
 		expect(error).toBeInstanceOf(Error);
 		expect((error as Error).message).toBe(expected);
+	});
+
+	const eof = 'Post "https://api.github.com/graphql": unexpected EOF';
+	const closed = 'Post "https://api.github.com/graphql": EOF';
+	const handshake = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout';
+	const windowsReset =
+		'Post "https://api.github.com/graphql": read tcp 192.0.2.2:50000->192.0.2.1:443: wsarecv: An existing connection was forcibly closed by the remote host.';
+	const lookup = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.invalid: no such host';
+	const notFound = "gh: Not Found (HTTP 404)";
+	it.each([
+		["repeats a read whose response was cut off", true, [eof], 2, undefined],
+		["repeats a read whose connection was closed", true, [closed], 2, undefined],
+		["repeats a read whose TLS handshake timed out", true, [handshake], 2, undefined],
+		["repeats a read whose connection was reset", true, ["read: connection reset by peer"], 2, undefined],
+		["repeats a read whose connection Windows reset", true, [windowsReset], 2, undefined],
+		["repeats a read that never connected", true, ["dial tcp 192.0.2.1:443: i/o timeout"], 2, undefined],
+		["reports the second connection failure", true, [eof, handshake], 2, handshake],
+		["does not repeat a read GitHub answered", true, [notFound], 1, notFound],
+		["does not repeat a failed name lookup", true, [lookup], 1, lookup],
+		["does not repeat a command that may have written", false, [eof], 1, eof],
+	] as const)("%s", async (_label, readOnly, failures, attempts, error) => {
+		const run = vi.spyOn(forgeCli, "runForgeCli").mockResolvedValue({ exitCode: 0, stdout: "42", stderr: "" });
+		for (const stderr of failures) run.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr });
+		const outcome = await github.text("/tmp", ["issue", "view", "42"], undefined, { readOnly }).then(
+			value => ({ value }),
+			(caught: Error) => ({ error: caught.message }),
+		);
+		expect(outcome).toEqual(error ? { error } : { value: "42" });
+		expect(run).toHaveBeenCalledTimes(attempts);
+	});
+
+	it.each([
+		["a JSON read", '"open"', () => github.json<string>("/tmp", ["issue", "view", "42"]), "open"],
+		[
+			"the checkout's repository",
+			"https://github.com/octo/repo",
+			() => resolveDefaultRepoMemoized(`/tmp/gh-dropped-${crypto.randomUUID()}`),
+			"octo/repo",
+		],
+		[
+			"a pull request's diff",
+			"diff --git a/a b/a\n",
+			() => fetchPrDiffFresh("/tmp", "octo/repo", 7, undefined).then(diff => diff.rendered),
+			"diff --git a/a b/a\n",
+		],
+	] as const)("repeats %s when the connection drops", async (_label, stdout, read, expected) => {
+		vi.spyOn(forgeCli, "runForgeCli")
+			.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: eof })
+			.mockResolvedValue({ exitCode: 0, stdout, stderr: "" });
+		expect(await read()).toBe(expected);
 	});
 });
 
