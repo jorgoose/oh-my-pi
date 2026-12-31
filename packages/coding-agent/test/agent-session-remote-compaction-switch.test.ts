@@ -11,7 +11,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, compactionResult, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import {
+	appendTrimmableTurn,
+	assistantMessage,
+	compactionResult,
+	useSessionHarness,
+	userMessage,
+} from "./helpers/agent-session-8";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const FACT = "COMPACTED-FACT";
@@ -27,13 +33,25 @@ function gptReply(text: string, input: number) {
 	return assistantMessage(text, { api: gpt.api, provider: gpt.provider, model: gpt.id, usage });
 }
 
-/** `turns` GPT turns behind an OpenAI remote compaction, then one kept reply (the small post-compaction usage). */
-function seedRemoteCompaction(turns: number): SessionManager {
+/**
+ * `trimmableTurns` turns of tool output and `turns` GPT turns behind an OpenAI remote compaction, then one kept reply
+ * (the small post-compaction usage).
+ */
+function seedRemoteCompaction(turns: number, trimmableTurns: number): SessionManager {
 	const sessionManager = SessionManager.inMemory();
+	for (let i = 0; i < trimmableTurns; i++) appendTrimmableTurn(sessionManager);
 	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
 	let lastId = "";
 	for (let i = 0; i < turns; i++) {
 		sessionManager.appendMessage(userMessage(`${FACT} ${i}: ${filler}`));
+		if (i === 0) {
+			sessionManager.appendMessage({
+				...gptReply("", 100),
+				content: [],
+				stopReason: "error",
+				retryRecovery: { kind: "auto-retry", status: "superseded", attempt: 1, recovery: "plain", note: "retried" },
+			});
+		}
 		lastId = sessionManager.appendMessage(gptReply(`reply ${i}: ${filler}`, 1_000 + i * 400));
 	}
 	const compactionItem = { type: "compaction", encrypted_content: NATIVE_STATE };
@@ -56,8 +74,8 @@ describe("switch after an OpenAI remote compaction", () => {
 	const harness = useSessionHarness();
 	beforeAll(() => harness.authStorage.keys.setRuntime("openai", "test-key"));
 
-	function startSession(turns: number, settings: Record<string, unknown> = {}) {
-		const sessionManager = seedRemoteCompaction(turns);
+	function startSession(turns: number, settings: Record<string, unknown> = {}, trimmableTurns = 0) {
+		const sessionManager = seedRemoteCompaction(turns, trimmableTurns);
 		const compactSpy = vi
 			.spyOn(compactionModule, "compact")
 			.mockImplementation(async (preparation, model) =>
@@ -92,6 +110,18 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(toGpt).toContain(PLACEHOLDER);
 	});
 
+	it("counts a hidden failed attempt together with the reply that a model switch brings back", async () => {
+		const { session } = startSession(2, { "compaction.enabled": false });
+		// GPT reads the native payload, so only the reply after the compaction is live.
+		expect(session.getSessionStats().tokens.input).toBe(2_000);
+
+		await session.setModel(claude);
+		expect(session.getSessionStats().tokens.input).toBe(100 + 1_000 + 1_400 + 2_000);
+
+		await session.setModel(gpt);
+		expect(session.getSessionStats().tokens.input).toBe(2_000);
+	});
+
 	it("compacts the history before the first request to a target whose window cannot hold it", async () => {
 		const { session, mock, compactSpy } = startSession(160, { "compaction.methodOrder": ["soft"] });
 
@@ -111,10 +141,13 @@ describe("switch after an OpenAI remote compaction", () => {
 	});
 
 	it("/switch onto history behind the compaction that the target cannot hold lands at once and owes a model-switch pass", async () => {
-		// Well under the default idle threshold, but over the target's own compaction trigger.
-		const { session, sessionManager, compactSpy } = startSession(160, {
-			"compaction.methodOrder": ["remote", "soft"],
-		});
+		// Well under the default idle threshold, but over the target's own compaction trigger, with enough tool output
+		// for a shake to pay off.
+		const { session, sessionManager, compactSpy } = startSession(
+			160,
+			{ "compaction.methodOrder": ["remote", "soft"] },
+			8,
+		);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
 		// The viewed usage fits the target; the history behind the compaction does not.
 		expect(session.getContextUsage()!.tokens).toBeLessThan(64_000);
