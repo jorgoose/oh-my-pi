@@ -21,8 +21,10 @@ import {
 	tryResolveCurrentRepoFresh,
 } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import { sanitizeRemoteName } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checkout";
+import { fetchPrDiffFresh } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
 import { getCached, putCached, resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import * as forgeCli from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
@@ -288,10 +290,11 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 				status: "modified",
 				additions: 2,
 				deletions: 1,
-				patch: "@@ -1,2 +1,3 @@\n-old\n+one\n+two",
+				patch: "@@ -1 +1,2 @@\n-old\n+one\n+* patch unavailable (binary or too large); additions 99, deletions 88",
 			},
 			{ filename: "src/added.ts", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+brand new" },
-			// A patch GitHub omitted keeps the file visible; a path with a header delimiter is quoted.
+			{ filename: "large.csv", status: "modified", additions: 1234, deletions: 56 },
+			{ filename: "old.csv", status: "removed", additions: 0, deletions: 789, patch: "" },
 			{ filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0 },
 			{
 				filename: "dir b/file.ts",
@@ -311,12 +314,17 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 		expect(payload.files).toMatchObject([
 			{ path: "src/big.ts", additions: 2, deletions: 1, changeType: "modified" },
 			{ path: "src/added.ts", additions: 1, deletions: 0, changeType: "added" },
-			{ path: "assets/logo.png" },
+			{ path: "large.csv", additions: 1234, deletions: 56 },
+			{ path: "old.csv", additions: 0, deletions: 789, changeType: "deleted" },
+			{ path: "assets/logo.png", additions: 0, deletions: 0 },
 			{ path: "dir b/file.ts", additions: 1, deletions: 1 },
 		]);
 		expect(payload.unified).toContain("diff --git a/src/big.ts b/src/big.ts");
 		expect(payload.unified).toContain("new file mode");
-		expect(payload.unified).toContain("patch unavailable");
+		const omitted = payload.files[2]!;
+		expect(payload.unified.slice(omitted.startOffset, omitted.endOffset)).toBe(
+			"diff --git a/large.csv b/large.csv\n* patch unavailable (binary or too large); additions 1234, deletions 56\n",
+		);
 		expect(payload.unified).toContain('diff --git "a/dir b/file.ts" "b/dir b/file.ts"');
 		// The metadata lookup precedes the files endpoint.
 		expect(argsOf(jsonSpy, 1)).toContain("/repos/owner/repo/pulls/79/files");
@@ -391,6 +399,56 @@ describe("GitHub command runner", () => {
 		);
 		expect(error).toBeInstanceOf(Error);
 		expect((error as Error).message).toBe(expected);
+	});
+
+	const eof = 'Post "https://api.github.com/graphql": unexpected EOF';
+	const closed = 'Post "https://api.github.com/graphql": EOF';
+	const handshake = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout';
+	const windowsReset =
+		'Post "https://api.github.com/graphql": read tcp 192.0.2.2:50000->192.0.2.1:443: wsarecv: An existing connection was forcibly closed by the remote host.';
+	const lookup = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.invalid: no such host';
+	const notFound = "gh: Not Found (HTTP 404)";
+	it.each([
+		["repeats a read whose response was cut off", true, [eof], 2, undefined],
+		["repeats a read whose connection was closed", true, [closed], 2, undefined],
+		["repeats a read whose TLS handshake timed out", true, [handshake], 2, undefined],
+		["repeats a read whose connection was reset", true, ["read: connection reset by peer"], 2, undefined],
+		["repeats a read whose connection Windows reset", true, [windowsReset], 2, undefined],
+		["repeats a read that never connected", true, ["dial tcp 192.0.2.1:443: i/o timeout"], 2, undefined],
+		["reports the second connection failure", true, [eof, handshake], 2, handshake],
+		["does not repeat a read GitHub answered", true, [notFound], 1, notFound],
+		["does not repeat a failed name lookup", true, [lookup], 1, lookup],
+		["does not repeat a command that may have written", false, [eof], 1, eof],
+	] as const)("%s", async (_label, readOnly, failures, attempts, error) => {
+		const run = vi.spyOn(forgeCli, "runForgeCli").mockResolvedValue({ exitCode: 0, stdout: "42", stderr: "" });
+		for (const stderr of failures) run.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr });
+		const outcome = await github.text("/tmp", ["issue", "view", "42"], undefined, { readOnly }).then(
+			value => ({ value }),
+			(caught: Error) => ({ error: caught.message }),
+		);
+		expect(outcome).toEqual(error ? { error } : { value: "42" });
+		expect(run).toHaveBeenCalledTimes(attempts);
+	});
+
+	it.each([
+		["a JSON read", '"open"', () => github.json<string>("/tmp", ["issue", "view", "42"]), "open"],
+		[
+			"the checkout's repository",
+			"https://github.com/octo/repo",
+			() => resolveDefaultRepoMemoized(`/tmp/gh-dropped-${crypto.randomUUID()}`),
+			"octo/repo",
+		],
+		[
+			"a pull request's diff",
+			"diff --git a/a b/a\n",
+			() => fetchPrDiffFresh("/tmp", "octo/repo", 7, undefined).then(diff => diff.rendered),
+			"diff --git a/a b/a\n",
+		],
+	] as const)("repeats %s when the connection drops", async (_label, stdout, read, expected) => {
+		vi.spyOn(forgeCli, "runForgeCli")
+			.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: eof })
+			.mockResolvedValue({ exitCode: 0, stdout, stderr: "" });
+		expect(await read()).toBe(expected);
 	});
 });
 
