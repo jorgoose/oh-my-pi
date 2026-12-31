@@ -8,10 +8,15 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
 import {
-	formatModelStringWithRouting,
+	describeExactModelIdentity,
+	type ExactModelIdentity,
+	exactModelIdentityOf,
 	getModelMatchPreferences,
+	isAmbiguousModelIdentity,
+	modelHasExactIdentity,
 	resolveAgentAdvisorRolePattern,
 	resolveExactModelIdentity,
+	resolveModelByExactIdentity,
 } from "../config/model-resolver";
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
@@ -21,7 +26,7 @@ import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
-import { loadSkills, type Skill } from "../extensibility/skills";
+import { inheritableSkills, loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
@@ -40,6 +45,7 @@ import { customSessionStorage, type SessionStorage } from "../session/session-st
 import type { EventBus } from "../utils/event-bus";
 import {
 	agentSpotlightSettings,
+	assertPerCallDispatchIdentity,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -118,6 +124,8 @@ export interface PersistedReviveSpec {
 	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
 	 */
 	readonly rootSessionId: string;
+	/** Owner of the revived ref ({@link AgentRef.ownerKey}); none when it was restored from disk. */
+	readonly ownerKey: string | undefined;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
@@ -235,6 +243,7 @@ export function createPersistedSubagentReviverFactory(
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
+				ownerKey: expectedRef.ownerKey,
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
@@ -269,17 +278,25 @@ async function narrowedSkills(
 	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots },
 ): Promise<Skill[]> {
 	if (names.length === 0) return [];
-	const kept = new Set(names);
-	const unlisted = new Set(hidden);
 	const { skills } = await loadSkills({
 		...cfgSkills.get(discovery.settings),
 		cwd: discovery.cwd,
 		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
 		extensionRoots: discovery.extensionRoots,
 	});
-	return skills
-		.filter(skill => kept.has(skill.name))
-		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+	return selectNarrowedSkills(skills, names, hidden);
+}
+
+function selectNarrowedSkills(
+	skills: readonly Skill[],
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+): Skill[] {
+	const kept = new Set(names);
+	return inheritableSkills(
+		skills.filter(skill => kept.has(skill.name)),
+		new Set(hidden),
+	);
 }
 
 /**
@@ -314,21 +331,34 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
 	let perCallModel: Model | undefined;
+	/** Provider, literal id, and upstream pin the revived per-call worker must keep. */
+	let perCallIdentity: ExactModelIdentity | undefined;
 	let assertApprovedModel: ((model: Model) => void) | undefined;
 	if (init.perCallModel) {
 		try {
-			if (!init.perCallModelIdentity || init.perCallThinkingLevel === undefined) {
+			const exact = init.perCallModelExact;
+			const saved = exact ? describeExactModelIdentity(exact) : init.perCallModelIdentity;
+			if (!saved || init.perCallThinkingLevel === undefined) {
 				throw new PerCallModelError(
 					`Cannot revive subagent "${ref.id}": its per-call model identity and thinking level were not recorded separately, so they cannot be restored exactly. The agent was not revived.`,
 				);
 			}
 			await spec.modelRegistry.awaitBackgroundRefresh();
-			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, spec.modelRegistry);
-			if (!perCallModel) {
+			// Older files hold only the display identity, which cannot tell a literal `org/model@host` id from `org/model` pinned to `host`.
+			if (!exact && isAmbiguousModelIdentity(saved, spec.modelRegistry)) {
 				throw new PerCallModelError(
-					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
+					`Cannot revive subagent "${ref.id}": its per-call model ${saved} names both an available model with that literal id and a base model pinned to that upstream, and this older session did not record which one it ran on, so it cannot be restored exactly. The agent was not revived.`,
 				);
 			}
+			perCallModel = exact
+				? resolveModelByExactIdentity(exact, spec.modelRegistry)
+				: resolveExactModelIdentity(saved, spec.modelRegistry);
+			if (!perCallModel) {
+				throw new PerCallModelError(
+					`Cannot revive subagent "${ref.id}": its per-call model ${saved} is no longer available. A per-call worker revives only on its exact saved model.`,
+				);
+			}
+			perCallIdentity = exactModelIdentityOf(perCallModel);
 			// File definitions follow the live parent's discovery scope; a missing parent
 			// can use current root file discovery, never unrelated root-local pseudonyms.
 			const discoverySession = parentSession ?? spec.root;
@@ -470,8 +500,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
-	// live ceiling, so a later level change or retry fallback stops there as before the revive; the parent's effort
-	// caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	// live ceiling, so a later agent-originated level change or retry fallback stops there as before the revive; the
+	// parent's effort caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	// The saved concrete level itself is restored unclamped, so an explicit user override survives the revive.
 	const taskCeiling = init.taskEffortCeiling || assertApprovedModel ? taskEffortCeiling(spec.settings) : undefined;
 	const thinkingLevelCeiling =
 		init.parentEffortCeiling && cfgTaskCapEffortAtParent.get(spec.settings)
@@ -512,6 +543,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
+			ownerKey: spec.ownerKey,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
@@ -521,6 +553,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
 							assertApprovedModel(model);
+							assertPerCallDispatchIdentity(model, perCallIdentity);
 							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
 						},
 					}
@@ -538,6 +571,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
+			// The narrowed skill list is fixed; rules and context files are rediscovered here.
+			inheritContext: parent => ({
+				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
+			}),
 			systemPrompt: () => [...init.systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
@@ -571,13 +608,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		throw error;
 	}
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.
-	if (init.perCallModel) {
+	if (perCallIdentity) {
 		try {
-			const saved = init.perCallModelIdentity!;
-			const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
-			if (identity !== saved) {
+			if (!session.model || !modelHasExactIdentity(session.model, perCallIdentity)) {
+				const found = session.model
+					? ` (resolution found ${describeExactModelIdentity(exactModelIdentityOf(session.model))})`
+					: "";
 				throw new PerCallModelError(
-					`Cannot revive subagent "${ref.id}": its per-call model ${saved} is no longer available${identity ? ` (resolution found ${identity})` : ""}. A per-call worker revives only on its exact saved model.`,
+					`Cannot revive subagent "${ref.id}": its per-call model ${describeExactModelIdentity(perCallIdentity)} is no longer available${found}. A per-call worker revives only on its exact saved model.`,
 				);
 			}
 			// An explicit unset selector must not inherit a new default while reviving.

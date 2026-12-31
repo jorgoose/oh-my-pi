@@ -16,6 +16,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { ExactModelIdentity } from "../config/model-resolver";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -120,6 +121,12 @@ export interface SessionHeader {
 	 * resumes the most recently active continuation instead. Forks never set it.
 	 */
 	continuationOf?: string;
+	/**
+	 * The client thread this session belongs to, when that is not the session itself: a client that addresses a
+	 * conversation by one id (ACP) keeps that id while `/new`, a branch or an extension moves it to new sessions.
+	 * Opening the thread opens its newest session. See `SessionManager.joinThread`.
+	 */
+	threadId?: string;
 	/** Prior absolute JSONL locations recorded by successful session moves. */
 	previousSessionFiles?: string[];
 	/** Local-only provider prompt-cache identity inherited by exact-route full forks; omitted from shares and HTML. */
@@ -291,6 +298,11 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	 * the cache lifetime then) and whether it read the cache. Absent on a failed, replaced or outdated refresh.
 	 */
 	cacheRefresh?: { sentAt: number; hit: boolean };
+	/**
+	 * When a side turn that replayed the live conversation was sent. Its prompt extends the conversation's, so a cache
+	 * read of it is a read of the conversation's entry.
+	 */
+	conversationReadAt?: number;
 	/** Wall time of the request in milliseconds. */
 	duration?: number;
 	/** Milliseconds until the first streamed token. */
@@ -488,8 +500,13 @@ export interface PersistedSessionInit {
 	resolvedModel?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
 	perCallModel?: boolean;
-	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; required for per-call revival. */
+	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; display, and revival of older files. */
 	perCallModelIdentity?: string;
+	/**
+	 * Provider, literal id, and upstream pin of the per-call model, kept apart: `perCallModelIdentity` cannot tell a
+	 * literal `org/model@host` id from `org/model` pinned to `host`. Per-call revival restores this exactly; absent on older files.
+	 */
+	perCallModelExact?: ExactModelIdentity;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
 	/**
