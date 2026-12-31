@@ -200,6 +200,31 @@ describe("smolscan compaction", () => {
 		expect(result!.summary).toContain("Turn #1: `bun test` → ERROR: assertion failed");
 	});
 
+	it("keeps clipped commands in the @smol prompt within the limit and well-formed", async () => {
+		const command = `${"a".repeat(139)}😀 tail`;
+		const entries: SessionEntry[] = [
+			userMsg("Run a long command"),
+			assistantWithCall("c1", "bash", { command }, "Running."),
+			toolOut("c1", "bash", "z".repeat(10_000)),
+			assistantText("Ran it."),
+			userMsg("Second turn kept live"),
+			assistantText("Ready."),
+		];
+		let capturedPrompt = "";
+		const result = await runSmolscanCompaction({
+			entries,
+			tokenizer,
+			smolModel: SMOL_MODEL,
+			completeImpl: async (_model, context) => {
+				capturedPrompt = promptOf(context);
+				return fakeReply("");
+			},
+		});
+		expect(result).toBeDefined();
+		expect(capturedPrompt).toContain(`Commands: ${"a".repeat(139)}…`);
+		expect(capturedPrompt.isWellFormed()).toBe(true);
+	});
+
 	it("propagates @smol call failures instead of committing a fallback compaction", async () => {
 		const entries: SessionEntry[] = [
 			userMsg("First turn to compact"),
@@ -221,6 +246,34 @@ describe("smolscan compaction", () => {
 		await expect(run(async () => ({ ...fakeReply(""), stopReason: "error", errorMessage: "   " }))).rejects.toThrow(
 			"smolscan model call failed",
 		);
+	});
+
+	it("asks @smol again once after a temporary failure and not after a permanent one", async () => {
+		const entries: SessionEntry[] = [
+			userMsg("First turn to compact"),
+			assistantText("First answer."),
+			userMsg("Second turn kept live"),
+			assistantText("Ready."),
+		];
+		const run = async (failure: { errorStatus: number; errorMessage: string }, failures: number) => {
+			let requests = 0;
+			const result = await runSmolscanCompaction({
+				entries,
+				tokenizer,
+				smolModel: SMOL_MODEL,
+				completeImpl: async () =>
+					requests++ < failures ? { ...fakeReply(""), stopReason: "error", ...failure } : fakeReply("no marks"),
+			}).catch((error: Error) => error.message);
+			return { requests, result };
+		};
+		const temporary = { errorStatus: 529, errorMessage: "529 overloaded_error" };
+
+		const recovered = await run(temporary, 1);
+		expect(recovered.requests).toBe(2);
+		expect(recovered.result).toMatchObject({ summary: expect.stringContaining("First") });
+		expect(await run(temporary, 5)).toEqual({ requests: 2, result: temporary.errorMessage });
+		const permanent = { errorStatus: 400, errorMessage: "400 invalid request" };
+		expect(await run(permanent, 5)).toEqual({ requests: 1, result: permanent.errorMessage });
 	});
 
 	describe("manual /compact fallback", () => {
